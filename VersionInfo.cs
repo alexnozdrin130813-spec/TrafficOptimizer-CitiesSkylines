@@ -15,7 +15,7 @@ namespace TrafficOptimizer.Core
         /// <summary>
         /// Текущая версия.
         /// </summary>
-        public const string Version = "1.3.3 Beta";
+        public const string Version = "1.4.7 Beta";
 
         /// <summary>
         /// Автор.

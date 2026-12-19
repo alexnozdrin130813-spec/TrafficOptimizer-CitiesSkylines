@@ -11,15 +11,22 @@ namespace TrafficOptimizer.Utils
         private static readonly List<VehicleData> _vehicles =
             new List<VehicleData>(16384);
 
-        private static readonly Dictionary<ushort, float> _lastSpeed =
-            new Dictionary<ushort, float>();
+        private static readonly Dictionary<ushort, TrackingState> _tracking =
+            new Dictionary<ushort, TrackingState>();
 
-        private static readonly Dictionary<ushort, int> _stuckCounter =
-            new Dictionary<ushort, int>();
+        private static readonly HashSet<ushort> _seenVehicleIds =
+            new HashSet<ushort>();
+
+        private static readonly List<ushort> _staleVehicleIds =
+            new List<ushort>();
 
         private static bool _cacheValid;
+        private static bool _reportedVehicleReadFailure;
 
         private static int _vehicleCount;
+        private static int _scannedSlotCount;
+        private static int _availableSlotCount;
+        private static int _readFailureCount;
 
 
         /// <summary>
@@ -46,31 +53,58 @@ namespace TrafficOptimizer.Utils
             VehicleManager manager =
                 Singleton<VehicleManager>.instance;
 
-            if (manager == null)
+            if (manager == null || manager.m_vehicles.m_buffer == null)
             {
                 Logger.Warning(
                     "VehicleManager not found.");
 
+                _vehicleCount = 0;
+                _scannedSlotCount = 0;
+                _availableSlotCount = 0;
+                _readFailureCount = 0;
+                _cacheValid = false;
+                ClearTrackingData();
                 return _vehicles;
             }
 
-            ushort maxVehicles = GetScanLimit((int)manager.m_vehicles.m_size);
+            _availableSlotCount = Math.Min(
+                (int)manager.m_vehicles.m_size,
+                manager.m_vehicles.m_buffer.Length);
+            int maxVehicles = GetScanLimit(_availableSlotCount);
+            maxVehicles = Math.Min(maxVehicles, _availableSlotCount);
+            _scannedSlotCount = maxVehicles;
+            _seenVehicleIds.Clear();
+            int readFailures = 0;
 
-            for (ushort vehicleId = 0;
-                 vehicleId < maxVehicles;
-                 vehicleId++)
+            for (int index = 0;
+                 index < maxVehicles;
+                 index++)
             {
-                Vehicle vehicle = manager.m_vehicles.m_buffer[vehicleId];
+                ushort vehicleId = (ushort)index;
+                try
+                {
+                    Vehicle vehicle = manager.m_vehicles.m_buffer[index];
+                    if (!IsValidVehicle(ref vehicle))
+                        continue;
 
-                if (!IsValidVehicle(ref vehicle))
-                    continue;
+                    _seenVehicleIds.Add(vehicleId);
+                    VehicleData data = CreateVehicleData(vehicleId, ref vehicle);
+                    _vehicles.Add(data);
+                }
+                catch (Exception)
+                {
+                    _tracking.Remove(vehicleId);
+                    readFailures++;
+                }
+            }
 
-                VehicleData data =
-                    CreateVehicleData(
-                        vehicleId,
-                        ref vehicle);
-
-                _vehicles.Add(data);
+            PruneStaleTrackingData();
+            _readFailureCount = readFailures;
+            if (readFailures > 0 && !_reportedVehicleReadFailure)
+            {
+                Logger.Warning("VehicleAnalyzer skipped " + readFailures +
+                               " vehicle records that could not be read; further per-scan warnings are suppressed.");
+                _reportedVehicleReadFailure = true;
             }
 
             _vehicleCount = _vehicles.Count;
@@ -91,7 +125,32 @@ namespace TrafficOptimizer.Utils
             return _vehicleCount;
         }
 
-        private static ushort GetScanLimit(int totalVehicles)
+        public static int ScannedSlotCount
+        {
+            get { return _scannedSlotCount; }
+        }
+
+        public static int AvailableSlotCount
+        {
+            get { return _availableSlotCount; }
+        }
+
+        public static int ReadFailureCount
+        {
+            get { return _readFailureCount; }
+        }
+
+        public static bool IsFullBufferScanComplete
+        {
+            get
+            {
+                return _availableSlotCount > 0 &&
+                       _scannedSlotCount == _availableSlotCount &&
+                       _readFailureCount == 0;
+            }
+        }
+
+        private static int GetScanLimit(int totalVehicles)
         {
             int mode = Config.Data.ScanDepthMode;
             mode = Math.Max(1, Math.Min(2, mode));
@@ -109,9 +168,9 @@ namespace TrafficOptimizer.Utils
             switch (effectiveMode)
             {
                 case 2:
-                    return (ushort)Math.Min(totalVehicles, 25000);
+                    return Math.Min(totalVehicles, 25000);
                 default:
-                    return (ushort)Math.Min(totalVehicles, 10000);
+                    return Math.Min(totalVehicles, 10000);
             }
         }
 
@@ -151,12 +210,12 @@ namespace TrafficOptimizer.Utils
             // Исправлено: читаем реальную скорость из данных машины
             // В Vehicle.Frame.m_speed хранится текущая скорость
             // Или можно использовать GetLastFrameVelocity()
-            data.Speed = ReadVehicleSpeed(ref vehicle);
+            float speed;
+            if (!TryReadVehicleSpeed(ref vehicle, out speed))
+                throw new InvalidOperationException("Vehicle velocity could not be read.");
+            data.Speed = speed;
 
-            data.IsStuck =
-                CalculateStuck(
-                    vehicleId,
-                    data.Speed);
+            data.IsStuck = CalculateStuck(vehicleId, ref vehicle, data.Speed);
 
             data.Type =
                 GetVehicleType(vehicle.Info);
@@ -167,37 +226,22 @@ namespace TrafficOptimizer.Utils
         /// <summary>
         /// Читает реальную скорость машины из игровых данных.
         /// </summary>
-        private static float ReadVehicleSpeed(ref Vehicle vehicle)
+        private static bool TryReadVehicleSpeed(ref Vehicle vehicle, out float speed)
         {
+            speed = 0f;
             try
             {
-                // Способ 1: через GetLastFrameVelocity (возвращает Vector3)
                 UnityEngine.Vector3 velocity = vehicle.GetLastFrameVelocity();
-                float speed = velocity.magnitude;
-                if (speed > 0.001f)
-                {
-                    // magnitude — в игровых единицах/кадр, переводим в ~км/ч
-                    return speed * 0.01f;
-                }
+                float measuredSpeed = velocity.magnitude;
+                if (float.IsNaN(measuredSpeed) || float.IsInfinity(measuredSpeed))
+                    return false;
 
-                // Способ 2: через m_flags
-                // Если машина стоит — скорость 0
-                if ((vehicle.m_flags & Vehicle.Flags.Stopped) != 0)
-                {
-                    return 0f;
-                }
-
-                // Способ 3: через скорость из последнего кадра
-                if (speed > 0f)
-                {
-                    return speed * 0.01f;
-                }
-
-                return 0f;
+                speed = measuredSpeed * 0.01f;
+                return true;
             }
             catch
             {
-                return 0f;
+                return false;
             }
         }
 
@@ -214,6 +258,12 @@ namespace TrafficOptimizer.Utils
 
             PathManager pathManager =
                 Singleton<PathManager>.instance;
+            if (pathManager == null || pathManager.m_pathUnits.m_buffer == null)
+                return 0;
+
+            uint pathId = vehicle.m_path;
+            if (pathId == 0 || pathId >= pathManager.m_pathUnits.m_buffer.Length)
+                return 0;
 
             byte pathPositionIndex =
                 vehicle.m_pathPositionIndex;
@@ -221,13 +271,15 @@ namespace TrafficOptimizer.Utils
             if (pathPositionIndex == 255)
                 pathPositionIndex = 0;
 
+            int positionIndex = pathPositionIndex >> 1;
+            PathUnit pathUnit = pathManager.m_pathUnits.m_buffer[pathId];
+            if (positionIndex >= pathUnit.m_positionCount)
+                return 0;
+
             PathUnit.Position position;
 
             bool found =
-                pathManager.m_pathUnits.m_buffer[vehicle.m_path]
-                    .GetPosition(
-                        pathPositionIndex >> 1,
-                        out position);
+                pathUnit.GetPosition(positionIndex, out position);
 
             if (!found)
                 return 0;
@@ -239,6 +291,9 @@ namespace TrafficOptimizer.Utils
             VehicleInfo info)
         {
             if (info == null)
+                return VehicleType.Unknown;
+
+            if (info.m_class == null)
                 return VehicleType.Unknown;
 
             switch (info.m_class.m_service)
@@ -270,28 +325,51 @@ namespace TrafficOptimizer.Utils
 
         private static bool CalculateStuck(
             ushort vehicleId,
+            ref Vehicle vehicle,
             float speed)
         {
-            if (!_lastSpeed.ContainsKey(vehicleId))
+            TrackingState state;
+            if (!_tracking.TryGetValue(vehicleId, out state) ||
+                !state.Matches(ref vehicle))
             {
-                _lastSpeed.Add(vehicleId, speed);
-                _stuckCounter.Add(vehicleId, 0);
-
+                state = new TrackingState(ref vehicle);
+                _tracking[vehicleId] = state;
                 return false;
             }
 
             if (speed < 0.2f)
             {
-                _stuckCounter[vehicleId]++;
+                if (state.StoppedSamples < 31)
+                    state.StoppedSamples++;
             }
             else
             {
-                _stuckCounter[vehicleId] = 0;
+                state.StoppedSamples = 0;
             }
 
-            _lastSpeed[vehicleId] = speed;
+            _tracking[vehicleId] = state;
 
-            return _stuckCounter[vehicleId] > 30;
+            return state.StoppedSamples > 30;
+        }
+
+        private static void PruneStaleTrackingData()
+        {
+            _staleVehicleIds.Clear();
+            foreach (KeyValuePair<ushort, TrackingState> entry in _tracking)
+            {
+                if (!_seenVehicleIds.Contains(entry.Key))
+                    _staleVehicleIds.Add(entry.Key);
+            }
+
+            for (int i = 0; i < _staleVehicleIds.Count; i++)
+                _tracking.Remove(_staleVehicleIds[i]);
+        }
+
+        private static void ClearTrackingData()
+        {
+            _tracking.Clear();
+            _seenVehicleIds.Clear();
+            _staleVehicleIds.Clear();
         }
 
         public static void Refresh()
@@ -303,10 +381,12 @@ namespace TrafficOptimizer.Utils
         public static void ClearCache()
         {
             _vehicles.Clear();
-            _lastSpeed.Clear();
-            _stuckCounter.Clear();
+            ClearTrackingData();
 
             _vehicleCount = 0;
+            _scannedSlotCount = 0;
+            _availableSlotCount = 0;
+            _readFailureCount = 0;
 
             _cacheValid = false;
         }
@@ -338,6 +418,36 @@ namespace TrafficOptimizer.Utils
 
             Logger.Info(
                 "VehicleAnalyzer shutdown.");
+        }
+
+        private struct TrackingState
+        {
+            private readonly ushort _infoIndex;
+            private readonly ushort _sourceBuilding;
+            private readonly ushort _targetBuilding;
+            private readonly ushort _transportLine;
+            private readonly uint _pathId;
+
+            public int StoppedSamples;
+
+            public TrackingState(ref Vehicle vehicle)
+            {
+                _infoIndex = vehicle.m_infoIndex;
+                _sourceBuilding = vehicle.m_sourceBuilding;
+                _targetBuilding = vehicle.m_targetBuilding;
+                _transportLine = vehicle.m_transportLine;
+                _pathId = vehicle.m_path;
+                StoppedSamples = 0;
+            }
+
+            public bool Matches(ref Vehicle vehicle)
+            {
+                return _infoIndex == vehicle.m_infoIndex &&
+                       _sourceBuilding == vehicle.m_sourceBuilding &&
+                       _targetBuilding == vehicle.m_targetBuilding &&
+                       _transportLine == vehicle.m_transportLine &&
+                       _pathId == vehicle.m_path;
+            }
         }
     }
 }

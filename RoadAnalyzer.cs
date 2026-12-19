@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using ColossalFramework;
 using TrafficOptimizer.Core;
 using TrafficOptimizer.Models;
+using TrafficOptimizer.Patches;
 
 namespace TrafficOptimizer.Utils
 {
@@ -18,10 +19,27 @@ namespace TrafficOptimizer.Utils
         private static readonly HashSet<ushort> _prioritySegments =
             new HashSet<ushort>();
 
+        private static readonly HashSet<ushort> _junctionNodes =
+            new HashSet<ushort>();
+
+        private static readonly List<ushort> _allSegments =
+            new List<ushort>(4096);
+
+        private static readonly Comparison<RoadData> RoadIdComparison =
+            delegate(RoadData left, RoadData right)
+            {
+                return left.SegmentId.CompareTo(right.SegmentId);
+            };
+
         private static bool _cacheValid;
         private static bool _prioritySegmentsValid;
+        private static int _prioritySegmentsRevision;
+        private static int _segmentScanCursor;
 
         private static int _cachedRoadCount;
+        private static int _scannedSegmentCount;
+        private static int _availableSegmentCount;
+        private static bool _networkScanComplete;
 
 
         /// <summary>
@@ -37,34 +55,47 @@ namespace TrafficOptimizer.Utils
         }
 
 
-        public static List<RoadData> ScanRoads(bool forceRefresh = false)
+        public static List<RoadData> ScanRoads(
+            bool forceRefresh = false,
+            int maximumSegments = 4096)
         {
             if (!forceRefresh && _cacheValid)
                 return _roads;
+
+            if (forceRefresh && !GameState.HarmonyInitialized)
+                _prioritySegmentsValid = false;
 
             _roads.Clear();
 
             NetManager manager = Singleton<NetManager>.instance;
 
-            if (manager == null)
+            if (manager == null || manager.m_segments.m_buffer == null)
             {
                 Logger.Warning("NetManager not found.");
+                _cachedRoadCount = 0;
+                _scannedSegmentCount = 0;
+                _availableSegmentCount = 0;
+                _networkScanComplete = false;
+                _cacheValid = false;
                 return _roads;
             }
 
+            EnsureNetworkIndex(manager);
             Dictionary<ushort, int> vehiclesPerSegment =
                 BuildVehicleCountPerSegment(forceRefresh);
 
-            HashSet<ushort> relevantSegments = GetPrioritySegments();
+            _availableSegmentCount = _allSegments.Count;
+            int scanCount = Math.Min(
+                Math.Max(1, maximumSegments),
+                _availableSegmentCount);
 
-            ushort maxSegments = (ushort)manager.m_segments.m_size;
-
-            for (ushort segmentId = 0;
-                 segmentId < maxSegments;
-                 segmentId++)
+            for (int i = 0; i < scanCount; i++)
             {
-                if (relevantSegments.Count > 0 && !relevantSegments.Contains(segmentId))
-                    continue;
+                if (_segmentScanCursor >= _allSegments.Count)
+                    _segmentScanCursor = 0;
+
+                ushort segmentId = _allSegments[_segmentScanCursor];
+                _segmentScanCursor++;
 
                 NetSegment segment = manager.m_segments.m_buffer[segmentId];
 
@@ -79,7 +110,11 @@ namespace TrafficOptimizer.Utils
                 _roads.Add(road);
             }
 
+            _roads.Sort(RoadIdComparison);
             _cachedRoadCount = _roads.Count;
+            _scannedSegmentCount = scanCount;
+            _networkScanComplete = _availableSegmentCount > 0 &&
+                                   scanCount >= _availableSegmentCount;
             _cacheValid = true;
 
             Logger.Debug(
@@ -126,6 +161,7 @@ namespace TrafficOptimizer.Utils
         {
             _cacheValid = false;
             _prioritySegmentsValid = false;
+            _segmentScanCursor = 0;
         }
 
         public static int GetRoadCount()
@@ -173,11 +209,19 @@ namespace TrafficOptimizer.Utils
             RoadData road = new RoadData
             {
                 SegmentId = segmentId,
+                StartNodeId = segment.m_startNode,
+                EndNodeId = segment.m_endNode,
+                AdjacentJunctionNodeId = GetAdjacentJunctionNode(
+                    segment.m_startNode,
+                    segment.m_endNode),
+                TouchesJunction = _junctionNodes.Contains(segment.m_startNode) ||
+                                  _junctionNodes.Contains(segment.m_endNode),
                 LaneCount = CountVehicleLanes(segment.Info),
                 VehicleCount = 0,
                 AverageSpeed = 0f,
-                Congestion = 0f,
-                IsBottleneck = false
+                ObservedVehiclesPerVehicleLane = 0f,
+                IsVehicleCountHotspotCandidate = false,
+                VanillaTrafficDensityRaw = segment.m_trafficDensity
             };
 
             try
@@ -189,8 +233,8 @@ namespace TrafficOptimizer.Utils
 
                 road.VehicleCount = vehicleCount;
 
-                road.Congestion =
-                    CalculateCongestion(
+                road.ObservedVehiclesPerVehicleLane =
+                    CalculateObservedVehiclesPerVehicleLane(
                         road.VehicleCount,
                         road.LaneCount);
             }
@@ -226,23 +270,14 @@ namespace TrafficOptimizer.Utils
             return lanes;
         }
 
-        private static float CalculateCongestion(
+        private static float CalculateObservedVehiclesPerVehicleLane(
             int vehicles,
             int lanes)
         {
             if (lanes <= 0)
                 return 0f;
 
-            float density =
-                (float)vehicles / lanes;
-
-            if (density > 1f)
-                density = 1f;
-
-            if (density < 0f)
-                density = 0f;
-
-            return density;
+            return (float)vehicles / lanes;
         }
 
         public static void Refresh()
@@ -289,8 +324,14 @@ namespace TrafficOptimizer.Utils
         {
             _roads.Clear();
             _prioritySegments.Clear();
+            _junctionNodes.Clear();
+            _allSegments.Clear();
 
             _cachedRoadCount = 0;
+            _scannedSegmentCount = 0;
+            _availableSegmentCount = 0;
+            _networkScanComplete = false;
+            _segmentScanCursor = 0;
 
             _cacheValid = false;
             _prioritySegmentsValid = false;
@@ -317,70 +358,107 @@ namespace TrafficOptimizer.Utils
 
         public static HashSet<ushort> GetPrioritySegments()
         {
-            if (_prioritySegmentsValid)
-                return _prioritySegments;
+            NetManager manager = Singleton<NetManager>.instance;
+            if (manager != null)
+                EnsureNetworkIndex(manager);
+            return _prioritySegments;
+        }
+
+        private static void EnsureNetworkIndex(NetManager manager)
+        {
+            int revision = NetworkChangePatch.Revision;
+            if (_prioritySegmentsValid &&
+                _prioritySegmentsRevision == revision)
+                return;
 
             _prioritySegments.Clear();
+            _junctionNodes.Clear();
+            _allSegments.Clear();
 
-            NetManager manager = Singleton<NetManager>.instance;
-            if (manager == null)
+            if (manager.m_nodes.m_buffer != null)
             {
-                _prioritySegmentsValid = true;
-                return _prioritySegments;
-            }
-
-            ushort maxNodes = (ushort)manager.m_nodes.m_size;
-            for (ushort nodeId = 0; nodeId < maxNodes; nodeId++)
-            {
-                NetNode node = manager.m_nodes.m_buffer[nodeId];
-                if ((node.m_flags & NetNode.Flags.Created) == 0)
-                    continue;
-
-                int connectedSegments = 0;
-                if (node.m_segment0 != 0) connectedSegments++;
-                if (node.m_segment1 != 0) connectedSegments++;
-                if (node.m_segment2 != 0) connectedSegments++;
-                if (node.m_segment3 != 0) connectedSegments++;
-
-                if (connectedSegments < 3)
-                    continue;
-
-                AddSegmentIfValid(node.m_segment0, _prioritySegments);
-                AddSegmentIfValid(node.m_segment1, _prioritySegments);
-                AddSegmentIfValid(node.m_segment2, _prioritySegments);
-                AddSegmentIfValid(node.m_segment3, _prioritySegments);
-            }
-
-            if (_prioritySegments.Count == 0)
-            {
-                ushort maxSegments = (ushort)manager.m_segments.m_size;
-                for (ushort segmentId = 0; segmentId < maxSegments; segmentId++)
+                int maxNodes = Math.Min(
+                    (int)manager.m_nodes.m_size,
+                    manager.m_nodes.m_buffer.Length);
+                for (int index = 0; index < maxNodes; index++)
                 {
-                    NetSegment segment = manager.m_segments.m_buffer[segmentId];
-                    if (IsValidSegment(ref segment))
+                    NetNode node = manager.m_nodes.m_buffer[index];
+                    if ((node.m_flags & NetNode.Flags.Created) != 0 &&
+                        CountConnectedSegments(node) >= 3)
+                        _junctionNodes.Add((ushort)index);
+                }
+            }
+
+            if (manager.m_segments.m_buffer != null)
+            {
+                int maxSegments = Math.Min(
+                    (int)manager.m_segments.m_size,
+                    manager.m_segments.m_buffer.Length);
+                for (int index = 0; index < maxSegments; index++)
+                {
+                    NetSegment segment = manager.m_segments.m_buffer[index];
+                    if (!IsValidSegment(ref segment))
+                        continue;
+
+                    ushort segmentId = (ushort)index;
+                    _allSegments.Add(segmentId);
+                    if (_junctionNodes.Contains(segment.m_startNode) ||
+                        _junctionNodes.Contains(segment.m_endNode))
                         _prioritySegments.Add(segmentId);
                 }
             }
 
+            _segmentScanCursor = 0;
+            _prioritySegmentsRevision = revision;
             _prioritySegmentsValid = true;
-            return _prioritySegments;
         }
 
-        private static void AddSegmentIfValid(ushort segmentId, HashSet<ushort> output)
+        private static int CountConnectedSegments(NetNode node)
         {
-            if (segmentId == 0)
-                return;
-
-            NetManager manager = Singleton<NetManager>.instance;
-            if (manager == null || segmentId >= manager.m_segments.m_size)
-                return;
-
-            NetSegment segment = manager.m_segments.m_buffer[segmentId];
-            if (IsValidSegment(ref segment))
-                output.Add(segmentId);
+            int count = 0;
+            if (node.m_segment0 != 0) count++;
+            if (node.m_segment1 != 0) count++;
+            if (node.m_segment2 != 0) count++;
+            if (node.m_segment3 != 0) count++;
+            if (node.m_segment4 != 0) count++;
+            if (node.m_segment5 != 0) count++;
+            if (node.m_segment6 != 0) count++;
+            if (node.m_segment7 != 0) count++;
+            return count;
         }
 
-        public static float GetAverageCongestion()
+        private static ushort GetAdjacentJunctionNode(
+            ushort startNodeId,
+            ushort endNodeId)
+        {
+            if (_junctionNodes.Contains(startNodeId))
+                return startNodeId;
+            if (_junctionNodes.Contains(endNodeId))
+                return endNodeId;
+            return 0;
+        }
+
+        public static int ScannedSegmentCount
+        {
+            get { return _scannedSegmentCount; }
+        }
+
+        public static int AvailableSegmentCount
+        {
+            get { return _availableSegmentCount; }
+        }
+
+        public static bool IsNetworkScanComplete
+        {
+            get { return _networkScanComplete; }
+        }
+
+        public static bool IsJunctionNode(ushort nodeId)
+        {
+            return _junctionNodes.Contains(nodeId);
+        }
+
+        public static float GetAverageObservedVehiclesPerVehicleLane()
         {
             if (!_cacheValid)
                 ScanRoads();
@@ -392,13 +470,13 @@ namespace TrafficOptimizer.Utils
 
             foreach (RoadData road in _roads)
             {
-                total += road.Congestion;
+                total += road.ObservedVehiclesPerVehicleLane;
             }
 
             return total / _roads.Count;
         }
 
-        public static int GetBottleneckCount()
+        public static int GetVehicleCountHotspotCandidateCount()
         {
             if (!_cacheValid)
                 ScanRoads();
@@ -407,7 +485,7 @@ namespace TrafficOptimizer.Utils
 
             foreach (RoadData road in _roads)
             {
-                if (road.IsBottleneck)
+                if (road.IsVehicleCountHotspotCandidate)
                     count++;
             }
 

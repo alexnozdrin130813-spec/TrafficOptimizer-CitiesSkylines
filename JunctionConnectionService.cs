@@ -11,34 +11,86 @@ namespace TrafficOptimizer.Services
     public sealed class JunctionConnectionService : ServiceBase
     {
         private const int DebounceFrames = 240;
+        private const int PeriodicCheckFrames = 7200;
+        private const int PeriodicNodeBatchSize = 128;
         private const int MaximumConnectionsPerNode = 2048;
         private static JunctionConnectionService _instance;
+        private static int _cityGeneration;
+        private static int _serviceGeneration;
 
+        private readonly Dictionary<ushort, List<Connection>> _ownedConnections =
+            new Dictionary<ushort, List<Connection>>();
         private NodeSignature[] _knownNodes;
         private int _observedRevision;
+        private int _periodicNodeCursor;
         private ulong _processAfterFrame;
+        private ulong _nextPeriodicCheckFrame;
         private bool _scanPending;
+        private bool _reportedRemovalFailure;
 
         public override string Name { get { return "TM:PE Junction Connections"; } }
 
+        public static void ResetManagedConnections()
+        {
+            JunctionConnectionService instance = _instance;
+            SimulationManager simulationManager = Singleton<SimulationManager>.instance;
+            if (instance == null || simulationManager == null)
+            {
+                Core.Logger.Warning("TrafficOptimizer has no active city service; no managed TM:PE connections were reset.");
+                return;
+            }
+
+            int cityGeneration = _cityGeneration;
+            try
+            {
+                simulationManager.AddAction(delegate
+                {
+                    if (object.ReferenceEquals(_instance, instance) &&
+                        cityGeneration == _cityGeneration &&
+                        GameState.CityLoaded)
+                        instance.RemoveOwnedConnections();
+                });
+            }
+            catch (Exception ex)
+            {
+                Core.Logger.Warning("Could not schedule TM:PE connection reset: " + ex.Message);
+            }
+        }
+
         public static void OnCityLoaded()
         {
+            _cityGeneration++;
             if (_instance != null)
+            {
+                TMPEBridge.ResetCache();
+                _instance._ownedConnections.Clear();
+                _instance._reportedRemovalFailure = false;
+                _instance._periodicNodeCursor = 0;
+                _instance._nextPeriodicCheckFrame = GameState.SimulationFrame;
                 _instance.CaptureBaseline();
+            }
         }
 
         public static void OnCityUnloading()
         {
+            _cityGeneration++;
             if (_instance != null)
             {
+                _instance.RemoveOwnedConnections();
                 _instance._knownNodes = null;
+                _instance._periodicNodeCursor = 0;
                 _instance._scanPending = false;
+                _instance._ownedConnections.Clear();
             }
+            TMPEBridge.ResetCache();
         }
 
         protected override void OnInitialize()
         {
             _instance = this;
+            _serviceGeneration++;
+            _periodicNodeCursor = 0;
+            _nextPeriodicCheckFrame = 0;
             if (GameState.CityLoaded)
                 CaptureBaseline();
         }
@@ -46,6 +98,16 @@ namespace TrafficOptimizer.Services
         protected override void OnUpdate()
         {
             if (!GameState.CityLoaded)
+                return;
+
+            if (!Config.Data.CanAutomaticallyConfigureLaneConnections)
+            {
+                _scanPending = false;
+                RemoveOwnedConnections();
+                return;
+            }
+
+            if ((DateTime.Now - GameState.CityLoadedTime).TotalSeconds < Config.Data.StartupDelaySeconds)
                 return;
 
             int revision = NetworkChangePatch.Revision;
@@ -56,16 +118,68 @@ namespace TrafficOptimizer.Services
                 _processAfterFrame = GameState.SimulationFrame + DebounceFrames;
             }
 
-            if (!_scanPending || GameState.SimulationFrame < _processAfterFrame)
+            if (_scanPending && GameState.SimulationFrame >= _processAfterFrame)
+            {
+                _scanPending = false;
+                ScanChangedNodes();
+            }
+
+            if (GameState.SimulationFrame >= _nextPeriodicCheckFrame)
+            {
+                _nextPeriodicCheckFrame = GameState.SimulationFrame + PeriodicCheckFrames;
+                ScanPeriodicJunctionBatch();
+            }
+        }
+
+        private void ScanPeriodicJunctionBatch()
+        {
+            if (!Config.Data.CanAutomaticallyConfigureLaneConnections)
                 return;
 
-            _scanPending = false;
-            ScanChangedNodes();
+            NetManager manager = Singleton<NetManager>.instance;
+            if (manager == null || manager.m_nodes.m_buffer == null)
+                return;
+
+            int nodeCount = Math.Min((int)manager.m_nodes.m_size, manager.m_nodes.m_buffer.Length);
+            if (nodeCount == 0)
+                return;
+
+            int checkedNodes = 0;
+            while (checkedNodes < PeriodicNodeBatchSize)
+            {
+                if (_periodicNodeCursor >= nodeCount)
+                    _periodicNodeCursor = 0;
+
+                ushort nodeId = (ushort)_periodicNodeCursor++;
+                checkedNodes++;
+                NetNode node = manager.m_nodes.m_buffer[nodeId];
+                if ((node.m_flags & NetNode.Flags.Created) == 0 || CountNodeSegments(node) < 3)
+                    continue;
+
+                TryConfigureNode(nodeId, node);
+            }
+        }
+
+        private static int CountNodeSegments(NetNode node)
+        {
+            int count = 0;
+            if (node.m_segment0 != 0) count++;
+            if (node.m_segment1 != 0) count++;
+            if (node.m_segment2 != 0) count++;
+            if (node.m_segment3 != 0) count++;
+            if (node.m_segment4 != 0) count++;
+            if (node.m_segment5 != 0) count++;
+            if (node.m_segment6 != 0) count++;
+            if (node.m_segment7 != 0) count++;
+            return count;
         }
 
         protected override void OnShutdown()
         {
+            _serviceGeneration++;
+            QueueOwnedConnectionCleanup();
             _knownNodes = null;
+            _periodicNodeCursor = 0;
             _scanPending = false;
             if (object.ReferenceEquals(_instance, this))
                 _instance = null;
@@ -74,7 +188,7 @@ namespace TrafficOptimizer.Services
         private void CaptureBaseline()
         {
             NetManager manager = Singleton<NetManager>.instance;
-            if (manager == null)
+            if (manager == null || manager.m_nodes.m_buffer == null)
                 return;
 
             _knownNodes = new NodeSignature[manager.m_nodes.m_buffer.Length];
@@ -88,7 +202,7 @@ namespace TrafficOptimizer.Services
         private void ScanChangedNodes()
         {
             NetManager manager = Singleton<NetManager>.instance;
-            if (manager == null)
+            if (manager == null || manager.m_nodes.m_buffer == null)
                 return;
 
             if (_knownNodes == null || _knownNodes.Length != manager.m_nodes.m_buffer.Length)
@@ -105,7 +219,7 @@ namespace TrafficOptimizer.Services
                     continue;
 
                 _knownNodes[i] = current;
-                if (current.Created && Config.Data.EnableAutomaticLaneConnections)
+                if (current.Created && Config.Data.CanAutomaticallyConfigureLaneConnections)
                     TryConfigureNode((ushort)i, node);
             }
         }
@@ -122,6 +236,9 @@ namespace TrafficOptimizer.Services
 
         private static void TryConfigureNode(ushort nodeId, NetNode node)
         {
+            if (!Config.Data.CanAutomaticallyConfigureLaneConnections)
+                return;
+
             object manager;
             MethodInfo hasConnections;
             MethodInfo addConnection;
@@ -132,6 +249,7 @@ namespace TrafficOptimizer.Services
                     out removeConnection, out transitionGroup))
                 return;
 
+            List<Connection> added = new List<Connection>();
             try
             {
                 if ((bool)hasConnections.Invoke(manager, new object[] { nodeId }))
@@ -141,39 +259,200 @@ namespace TrafficOptimizer.Services
                 if (approaches.Count < 3)
                     return;
 
-                JunctionTemplate template = DetectTemplate(approaches);
-                List<Connection> connections = BuildConnections(approaches, template);
+                if (HasExistingLaneArrowOverrides(approaches))
+                {
+                    Core.Logger.Debug("Skipped node " + nodeId + " because TM:PE lane arrows are customized or could not be verified.");
+                    return;
+                }
+
+                JunctionProfile profile = BuildProfile(approaches);
+                if (!profile.IsSupported)
+                {
+                    Core.Logger.Debug("Skipped unsupported " + profile.Shape +
+                                      " TM:PE profile at node " + nodeId + ".");
+                    return;
+                }
+
+                List<Connection> connections = BuildConnections(approaches, profile.Shape);
                 if (!HasCompleteCoverage(approaches, connections) ||
                     connections.Count == 0 || connections.Count > MaximumConnectionsPerNode)
                     return;
 
-                List<Connection> added = new List<Connection>(connections.Count);
+                added = new List<Connection>(connections.Count);
                 for (int i = 0; i < connections.Count; i++)
                 {
                     Connection connection = connections[i];
-                    object result = addConnection.Invoke(manager, new object[]
+                    if (!TMPEBridge.TryAddLaneConnection(
+                            manager,
+                            addConnection,
+                            connection.FromLane,
+                            connection.ToLane,
+                            connection.AtStartNode,
+                            transitionGroup))
                     {
-                        connection.FromLane,
-                        connection.ToLane,
-                        connection.AtStartNode,
-                        transitionGroup
-                    });
-
-                    if (result is bool && !(bool)result)
-                    {
-                        Rollback(manager, removeConnection, transitionGroup, added);
+                        Rollback(nodeId, manager, removeConnection, transitionGroup, added);
+                        added.Clear();
                         return;
                     }
 
                     added.Add(connection);
                 }
 
-                Core.Logger.Info("Applied " + template + " lane template with " + connections.Count +
-                                 " TM:PE connections at node " + nodeId + ".");
+                _instance.TrackOwnedConnections(nodeId, added);
+                Core.Logger.Debug("Applied " + profile + " lane template with " + connections.Count +
+                                  " TM:PE connections at node " + nodeId + ".");
+                added.Clear();
+
             }
             catch (Exception ex)
             {
+                Rollback(nodeId, manager, removeConnection, transitionGroup, added);
+                added.Clear();
                 Core.Logger.Warning("TM:PE lane connections skipped at node " + nodeId + ": " + ex.Message);
+            }
+        }
+
+        private static bool HasExistingLaneArrowOverrides(List<Approach> approaches)
+        {
+            HashSet<uint> checkedLanes = new HashSet<uint>();
+            for (int i = 0; i < approaches.Count; i++)
+            {
+                Approach approach = approaches[i];
+                for (int direction = 0; direction < 2; direction++)
+                {
+                    List<LaneEnd> lanes = direction == 0 ? approach.Incoming : approach.Outgoing;
+                    for (int j = 0; j < lanes.Count; j++)
+                    {
+                        LaneEnd lane = lanes[j];
+                        if (!checkedLanes.Add(lane.LaneId))
+                            continue;
+
+                        int currentArrows;
+                        if (!TMPEBridge.TryReadFinalLaneArrows(lane.LaneId, out currentArrows))
+                            return true;
+
+                        int defaultArrows = GetLaneTurnMask(lane.Flags);
+                        if (currentArrows != defaultArrows)
+                            return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private void TrackOwnedConnections(ushort nodeId, List<Connection> connections)
+        {
+            List<Connection> owned;
+            if (!_ownedConnections.TryGetValue(nodeId, out owned))
+            {
+                owned = new List<Connection>(connections.Count);
+                _ownedConnections.Add(nodeId, owned);
+            }
+
+            owned.AddRange(connections);
+        }
+
+        private int RemoveOwnedConnections()
+        {
+            if (_ownedConnections.Count == 0)
+                return 0;
+
+            object manager;
+            MethodInfo hasConnections;
+            MethodInfo addConnection;
+            MethodInfo removeConnection;
+            object transitionGroup;
+            if (!TMPEBridge.TryGetLaneConnectionApi(
+                    out manager, out hasConnections, out addConnection,
+                    out removeConnection, out transitionGroup))
+            {
+                if (!_reportedRemovalFailure)
+                {
+                    Core.Logger.Warning("Could not resolve TM:PE removal API; retaining ownership records for a later retry.");
+                    _reportedRemovalFailure = true;
+                }
+                return 0;
+            }
+
+            int removed = 0;
+            List<ushort> completedNodes = new List<ushort>();
+            foreach (KeyValuePair<ushort, List<Connection>> entry in _ownedConnections)
+            {
+                List<Connection> owned = entry.Value;
+                for (int i = owned.Count - 1; i >= 0; i--)
+                {
+                    Connection connection = owned[i];
+                    if (TMPEBridge.TryRemoveLaneConnection(
+                            manager,
+                            removeConnection,
+                            connection.FromLane,
+                            connection.ToLane,
+                            connection.AtStartNode,
+                            transitionGroup))
+                    {
+                        owned.RemoveAt(i);
+                        removed++;
+                    }
+                }
+
+                if (owned.Count == 0)
+                    completedNodes.Add(entry.Key);
+            }
+
+            for (int i = 0; i < completedNodes.Count; i++)
+                _ownedConnections.Remove(completedNodes[i]);
+
+            if (removed > 0)
+                Core.Logger.Info("Removed " + removed + " TrafficOptimizer-owned TM:PE lane connections.");
+            if (_ownedConnections.Count > 0 && !_reportedRemovalFailure)
+            {
+                Core.Logger.Warning("Some TrafficOptimizer-owned TM:PE lane connections could not be removed; manual TM:PE settings were left untouched.");
+                _reportedRemovalFailure = true;
+            }
+            else if (_ownedConnections.Count == 0)
+            {
+                _reportedRemovalFailure = false;
+            }
+
+            return removed;
+        }
+
+        private void QueueOwnedConnectionCleanup()
+        {
+            if (_ownedConnections.Count == 0)
+            {
+                TMPEBridge.ResetCache();
+                return;
+            }
+
+            SimulationManager simulationManager = Singleton<SimulationManager>.instance;
+            if (simulationManager == null)
+            {
+                Core.Logger.Warning("SimulationManager unavailable; TrafficOptimizer-owned TM:PE connections could not be cleaned up.");
+                TMPEBridge.ResetCache();
+                return;
+            }
+
+            int cityGeneration = _cityGeneration;
+            int serviceGeneration = _serviceGeneration;
+            try
+            {
+                simulationManager.AddAction(delegate
+                {
+                    if (cityGeneration == _cityGeneration &&
+                        serviceGeneration == _serviceGeneration &&
+                        GameState.CityLoaded)
+                    {
+                        RemoveOwnedConnections();
+                        TMPEBridge.ResetCache();
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Core.Logger.Warning("Could not schedule TM:PE connection cleanup: " + ex.Message);
+                TMPEBridge.ResetCache();
             }
         }
 
@@ -181,7 +460,7 @@ namespace TrafficOptimizer.Services
         {
             List<Approach> approaches = new List<Approach>(8);
             NetManager manager = Singleton<NetManager>.instance;
-            if (manager == null)
+            if (manager == null || manager.m_segments.m_buffer == null)
                 return approaches;
 
             for (int i = 0; i < 8; i++)
@@ -228,7 +507,7 @@ namespace TrafficOptimizer.Services
             Approach approach)
         {
             NetInfo.Lane[] laneInfos = segment.Info.m_lanes;
-            if (laneInfos == null || laneInfos.Length == 0)
+            if (laneInfos == null || laneInfos.Length == 0 || manager.m_lanes.m_buffer == null)
                 return false;
 
             bool invert = (segment.m_flags & NetSegment.Flags.Invert) != 0;
@@ -281,7 +560,7 @@ namespace TrafficOptimizer.Services
 
         private static List<Connection> BuildConnections(
             List<Approach> approaches,
-            JunctionTemplate template)
+            JunctionShape shape)
         {
             List<Connection> connections = new List<Connection>();
             for (int i = 0; i < approaches.Count; i++)
@@ -299,7 +578,7 @@ namespace TrafficOptimizer.Services
                             continue;
 
                         Approach to = approaches[j];
-                        int movement = GetMovementMask(inboundDirection, to.OutwardDirection, template);
+                        int movement = GetMovementMask(inboundDirection, to.OutwardDirection, shape);
                         if (movement == 0 || (laneTurns != 0 && (laneTurns & movement) == 0))
                             continue;
 
@@ -334,10 +613,10 @@ namespace TrafficOptimizer.Services
         private static int GetMovementMask(
             Vector3 inbound,
             Vector3 outbound,
-            JunctionTemplate template)
+            JunctionShape shape)
         {
             float dot = inbound.x * outbound.x + inbound.z * outbound.z;
-            float straightThreshold = template == JunctionTemplate.Y ? 0.82f : 0.65f;
+            float straightThreshold = shape == JunctionShape.Y ? 0.82f : 0.65f;
             if (dot > straightThreshold)
                 return 2;
             if (dot < -0.95f)
@@ -357,31 +636,30 @@ namespace TrafficOptimizer.Services
             if (target.Outgoing.Count == 0)
                 return selected;
 
-            if (movement == 1)
-            {
-                selected.Add(target.Outgoing[0]);
-                return selected;
-            }
-
-            if (movement == 4)
-            {
-                selected.Add(target.Outgoing[target.Outgoing.Count - 1]);
-                return selected;
-            }
-
             int sourceRank = source.Incoming.IndexOf(incoming);
             int sourceCount = source.Incoming.Count;
             int targetCount = target.Outgoing.Count;
             if (sourceRank < 0 || sourceCount == 0)
                 return selected;
 
-            int firstTarget = sourceRank * targetCount / sourceCount;
-            int lastTarget = ((sourceRank + 1) * targetCount - 1) / sourceCount;
-            if (lastTarget >= targetCount)
-                lastTarget = targetCount - 1;
+            int targetIndex;
+            if (movement == 1)
+            {
+                targetIndex = 0;
+            }
+            else if (movement == 4)
+            {
+                targetIndex = targetCount - 1;
+            }
+            else
+            {
+                targetIndex = sourceRank * targetCount / sourceCount;
+            }
 
-            for (int i = firstTarget; i <= lastTarget; i++)
-                selected.Add(target.Outgoing[i]);
+            if (targetIndex >= targetCount)
+                targetIndex = targetCount - 1;
+
+            selected.Add(target.Outgoing[targetIndex]);
 
             return selected;
         }
@@ -433,8 +711,9 @@ namespace TrafficOptimizer.Services
             return true;
         }
 
-        private static JunctionTemplate DetectTemplate(List<Approach> approaches)
+        private static JunctionProfile BuildProfile(List<Approach> approaches)
         {
+            JunctionShape shape;
             if (approaches.Count == 3)
             {
                 for (int i = 0; i < approaches.Count; i++)
@@ -446,11 +725,12 @@ namespace TrafficOptimizer.Services
                             int thirdIndex = 3 - i - j;
                             Vector3 axis = (approaches[i].OutwardDirection - approaches[j].OutwardDirection).normalized;
                             float sideAngle = Math.Abs(Vector3.Dot(axis, approaches[thirdIndex].OutwardDirection));
-                            return sideAngle < 0.35f ? JunctionTemplate.T : JunctionTemplate.Y;
+                            shape = sideAngle < 0.35f ? JunctionShape.T : JunctionShape.Y;
+                            return CreateProfile(approaches, shape);
                         }
                     }
                 }
-                return JunctionTemplate.Y;
+                return CreateProfile(approaches, JunctionShape.Y);
             }
 
             if (approaches.Count == 4)
@@ -460,9 +740,41 @@ namespace TrafficOptimizer.Services
                     for (int j = i + 1; j < approaches.Count; j++)
                         if (Vector3.Dot(approaches[i].OutwardDirection, approaches[j].OutwardDirection) < -0.75f)
                             oppositePairs++;
-                return oppositePairs >= 2 ? JunctionTemplate.X : JunctionTemplate.FourWay;
+                shape = oppositePairs >= 2 ? JunctionShape.X : JunctionShape.FourWay;
+                return CreateProfile(approaches, shape);
             }
-            return JunctionTemplate.MultiWay;
+            return CreateProfile(approaches, JunctionShape.MultiWay);
+        }
+
+        private static JunctionProfile CreateProfile(
+            List<Approach> approaches,
+            JunctionShape shape)
+        {
+            int minimumIncoming = int.MaxValue;
+            int maximumIncoming = 0;
+            int minimumOutgoing = int.MaxValue;
+            int maximumOutgoing = 0;
+            bool bidirectional = true;
+
+            for (int i = 0; i < approaches.Count; i++)
+            {
+                int incoming = approaches[i].Incoming.Count;
+                int outgoing = approaches[i].Outgoing.Count;
+                minimumIncoming = Math.Min(minimumIncoming, incoming);
+                maximumIncoming = Math.Max(maximumIncoming, incoming);
+                minimumOutgoing = Math.Min(minimumOutgoing, outgoing);
+                maximumOutgoing = Math.Max(maximumOutgoing, outgoing);
+                bidirectional = bidirectional && incoming > 0 && outgoing > 0;
+            }
+
+            return new JunctionProfile(
+                shape,
+                approaches.Count,
+                minimumIncoming,
+                maximumIncoming,
+                minimumOutgoing,
+                maximumOutgoing,
+                bidirectional);
         }
 
         private static ushort GetSegmentId(NetNode node, int index)
@@ -481,28 +793,30 @@ namespace TrafficOptimizer.Services
         }
 
         private static void Rollback(
+            ushort nodeId,
             object manager,
             MethodInfo removeMethod,
             object transitionGroup,
             List<Connection> added)
         {
+            List<Connection> notRemoved = new List<Connection>();
             for (int i = added.Count - 1; i >= 0; i--)
             {
                 Connection connection = added[i];
-                try
-                {
-                    removeMethod.Invoke(manager, new object[]
-                    {
+                if (!TMPEBridge.TryRemoveLaneConnection(
+                        manager,
+                        removeMethod,
                         connection.FromLane,
                         connection.ToLane,
                         connection.AtStartNode,
-                        transitionGroup
-                    });
-                }
-                catch
+                        transitionGroup))
                 {
+                    notRemoved.Add(connection);
                 }
             }
+
+            if (notRemoved.Count > 0 && _instance != null)
+                _instance.TrackOwnedConnections(nodeId, notRemoved);
         }
 
         private sealed class Approach
@@ -537,13 +851,48 @@ namespace TrafficOptimizer.Services
             }
         }
 
-        private enum JunctionTemplate
+        private enum JunctionShape
         {
             T,
             Y,
             X,
             FourWay,
             MultiWay
+        }
+
+        private sealed class JunctionProfile
+        {
+            public readonly JunctionShape Shape;
+            public readonly int ApproachCount;
+            public readonly int MinimumIncomingLanes;
+            public readonly int MaximumIncomingLanes;
+            public readonly int MinimumOutgoingLanes;
+            public readonly int MaximumOutgoingLanes;
+            public readonly bool IsSupported;
+
+            public JunctionProfile(
+                JunctionShape shape,
+                int approachCount,
+                int minimumIncomingLanes,
+                int maximumIncomingLanes,
+                int minimumOutgoingLanes,
+                int maximumOutgoingLanes,
+                bool isSupported)
+            {
+                Shape = shape;
+                ApproachCount = approachCount;
+                MinimumIncomingLanes = minimumIncomingLanes;
+                MaximumIncomingLanes = maximumIncomingLanes;
+                MinimumOutgoingLanes = minimumOutgoingLanes;
+                MaximumOutgoingLanes = maximumOutgoingLanes;
+                IsSupported = isSupported;
+            }
+
+            public override string ToString()
+            {
+                  return Shape + "-way in=" + MinimumIncomingLanes + ".." + MaximumIncomingLanes +
+                      ", out=" + MinimumOutgoingLanes + ".." + MaximumOutgoingLanes;
+            }
         }
 
         private struct Connection

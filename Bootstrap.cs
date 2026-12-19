@@ -12,6 +12,8 @@ namespace TrafficOptimizer.Core
     /// </summary>
     public static class Bootstrap
     {
+        private delegate void ShutdownAction();
+
         private static bool _initialized;
 
 
@@ -41,12 +43,9 @@ namespace TrafficOptimizer.Core
                 Logger.Info(
                     "Config loaded.");
 
-                // Применяем DebugMode из конфига
-                GameState.DebugMode = Config.Data.DebugMode;
-
-
                 // 3. Инициализация состояния
                 GameState.Initialize();
+                GameState.DebugMode = Config.Data.DebugMode;
 
 
                 Logger.Info(
@@ -87,8 +86,8 @@ namespace TrafficOptimizer.Core
             {
                 Logger.Exception(ex);
 
-                // Не перезапускаем исключение — игра не должна падать
-                // из-за ошибки в моде
+                CleanupAfterFailedInitialization();
+                _initialized = false;
                 Logger.Error("TrafficOptimizer failed to initialize, but game will continue.");
             }
         }
@@ -103,33 +102,34 @@ namespace TrafficOptimizer.Core
                 return;
 
 
+            Logger.Info("Stopping TrafficOptimizer...");
+            RunShutdownStep("services", ServiceManager.Shutdown);
+            RunShutdownStep("road analyzer", RoadAnalyzer.Shutdown);
+            RunShutdownStep("vehicle analyzer", VehicleAnalyzer.Shutdown);
+            RunShutdownStep("Harmony", HarmonyBootstrap.Shutdown);
+            RunShutdownStep("configuration", Config.Save);
+            _initialized = false;
+            Logger.Shutdown();
+        }
+
+        private static void CleanupAfterFailedInitialization()
+        {
+            RunShutdownStep("services after failed initialization", ServiceManager.Shutdown);
+            RunShutdownStep("road analyzer after failed initialization", RoadAnalyzer.Shutdown);
+            RunShutdownStep("vehicle analyzer after failed initialization", VehicleAnalyzer.Shutdown);
+            RunShutdownStep("Harmony after failed initialization", HarmonyBootstrap.Shutdown);
+            RunShutdownStep("configuration after failed initialization", Config.Save);
+        }
+
+        private static void RunShutdownStep(string name, ShutdownAction action)
+        {
             try
             {
-                Logger.Info(
-                    "Stopping TrafficOptimizer...");
-
-                ServiceManager.Shutdown();
-
-
-                RoadAnalyzer.Shutdown();
-
-
-                VehicleAnalyzer.Shutdown();
-
-
-                HarmonyBootstrap.Shutdown();
-
-
-                Config.Save();
-
-
-                Logger.Shutdown();
-
-
-                _initialized = false;
+                action();
             }
             catch (Exception ex)
             {
+                Logger.Error("Failed to shut down " + name + ".");
                 Logger.Exception(ex);
             }
         }

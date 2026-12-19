@@ -27,9 +27,8 @@ namespace TrafficOptimizer.Core
         public int ScanInterval { get; set; }
 
         /// <summary>
-        /// Режим глубины сканирования трафика.
-        /// Нормально = до 10000 машин, Средне = до 25000 машин.
-        /// Больше сканирование = выше точность, но ниже FPS.
+        /// Vehicle-buffer scan mode: 1 scans at most 10,000 prefix slots,
+        /// 2 scans the available buffer (at most 16,384 slots in the verified game build).
         /// </summary>
         public int ScanDepthMode { get; set; }
 
@@ -44,18 +43,35 @@ namespace TrafficOptimizer.Core
         public int MinFpsThreshold { get; set; }
 
         /// <summary>
-        /// Захват игрового лога (DebugOutputPanel) в файл.
-        /// Сохраняет только сообщения TrafficOptimizer и все Error.
-        /// </summary>
-        public bool EnableGameLogCapture { get; set; }
-
-        /// <summary>
         /// Задержка перед началом тяжёлых сканов после запуска мода (секунды).
         /// Полезно для сокращения времени загрузки игры.
         /// </summary>
         public int StartupDelaySeconds { get; set; }
 
         public bool EnableAutomaticLaneConnections { get; set; }
+
+        /// <summary>
+        /// Master consent for automatic traffic-network interventions.
+        /// </summary>
+        public bool EnableAutomaticInterventions { get; set; }
+
+        public int AnalysisMode { get; set; }
+        public int MinimumLaneSamples { get; set; }
+        public int HighRawDensityThreshold { get; set; }
+        public int MinimumRawDensityDifference { get; set; }
+        public int SlowRelativeSpeedThresholdTenThousandths { get; set; }
+        public int SevereRelativeSpeedThresholdTenThousandths { get; set; }
+        public int LaneSpeedDifferenceThresholdTenThousandths { get; set; }
+        public int MinimumPersistentWindows { get; set; }
+
+        public bool CanAutomaticallyConfigureLaneConnections
+        {
+            get
+            {
+                return EnableAutomaticInterventions &&
+                       EnableAutomaticLaneConnections;
+            }
+        }
 
         /// <summary>
         /// Конструктор со значениями по умолчанию.
@@ -66,12 +82,20 @@ namespace TrafficOptimizer.Core
             EnableBottleneckDetection = true;
             DebugMode = false;
             ScanInterval = 120;
-            ScanDepthMode = 1;
-            EnableAdaptiveScanning = true;
+            ScanDepthMode = 2;
+            EnableAdaptiveScanning = false;
             MinFpsThreshold = 45;
-            EnableGameLogCapture = false;
             StartupDelaySeconds = 90;
             EnableAutomaticLaneConnections = true;
+            EnableAutomaticInterventions = false;
+            AnalysisMode = 0;
+            MinimumLaneSamples = 5;
+            HighRawDensityThreshold = 128;
+            MinimumRawDensityDifference = 32;
+            SlowRelativeSpeedThresholdTenThousandths = 6500;
+            SevereRelativeSpeedThresholdTenThousandths = 3500;
+            LaneSpeedDifferenceThresholdTenThousandths = 1500;
+            MinimumPersistentWindows = 3;
         }
     }
 }

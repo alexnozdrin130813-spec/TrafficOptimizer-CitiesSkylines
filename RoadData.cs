@@ -15,6 +15,14 @@ namespace TrafficOptimizer.Models
             set;
         }
 
+        public ushort StartNodeId { get; set; }
+
+        public ushort EndNodeId { get; set; }
+
+        public ushort AdjacentJunctionNodeId { get; set; }
+
+        public bool TouchesJunction { get; set; }
+
 
         /// <summary>
         /// Количество полос.
@@ -27,7 +35,7 @@ namespace TrafficOptimizer.Models
 
 
         /// <summary>
-        /// Количество машин на участке.
+        /// Created vehicle records found for this segment within the scanned vehicle-buffer prefix.
         /// </summary>
         public int VehicleCount
         {
@@ -47,19 +55,24 @@ namespace TrafficOptimizer.Models
 
 
         /// <summary>
-        /// Уровень загрузки дороги 0-100.
+        /// Point-in-time observed vehicles per vehicle lane; not a percentage or occupancy.
         /// </summary>
-        public float Congestion
+        public float ObservedVehiclesPerVehicleLane
         {
             get;
             set;
         }
 
-
         /// <summary>
-        /// Является ли участок проблемным.
+        /// Candidate based only on the observed vehicle-count-per-lane proxy.
         /// </summary>
-        public bool IsBottleneck
+        public bool IsVehicleCountHotspotCandidate
+        {
+            get;
+            set;
+        }
+
+        public byte VanillaTrafficDensityRaw
         {
             get;
             set;

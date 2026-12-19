@@ -11,6 +11,9 @@
     <AssemblyName>TrafficOptimizer</AssemblyName>
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
+    <AssemblyVersion>1.4.7.0</AssemblyVersion>
+    <FileVersion>1.4.7.0</FileVersion>
+    <CitiesManagedDir Condition=" '$(CitiesManagedDir)' == '' ">C:\Program Files (x86)\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed</CitiesManagedDir>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <DebugSymbols>true</DebugSymbols>
@@ -30,24 +33,21 @@
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="0Harmony, Version=1.2.0.1, Culture=neutral, processorArchitecture=MSIL">
-      <HintPath>..\packages\Lib.Harmony.1.2.0.1\lib\net35\0Harmony.dll</HintPath>
-    </Reference>
     <Reference Include="Assembly-CSharp">
-      <HintPath>..\..\..\..\..\..\Program Files (x86)\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <HintPath>$(CitiesManagedDir)\Assembly-CSharp.dll</HintPath>
     </Reference>
     <Reference Include="ColossalManaged">
-      <HintPath>..\..\..\..\..\..\Program Files (x86)\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\ColossalManaged.dll</HintPath>
+      <HintPath>$(CitiesManagedDir)\ColossalManaged.dll</HintPath>
     </Reference>
     <Reference Include="ICities">
-      <HintPath>..\..\..\..\..\..\Program Files (x86)\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\ICities.dll</HintPath>
+      <HintPath>$(CitiesManagedDir)\ICities.dll</HintPath>
     </Reference>
     <Reference Include="System" />
     <Reference Include="System.Core" />
     <Reference Include="System.Xml" />
     <Reference Include="System.Data" />
     <Reference Include="UnityEngine">
-      <HintPath>..\..\..\..\..\..\Program Files (x86)\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\UnityEngine.dll</HintPath>
+      <HintPath>$(CitiesManagedDir)\UnityEngine.dll</HintPath>
     </Reference>
   </ItemGroup>
   <ItemGroup>
@@ -63,17 +63,30 @@
     <Compile Include="Core\ServiceLocator.cs" />
     <Compile Include="Core\VersionInfo.cs" />
     <Compile Include="LoadingExtension.cs" />
+    <Compile Include="Loading\TrafficHistoryDataExtension.cs" />
     <Compile Include="Mod.cs" />
     <Compile Include="ModInfo.cs" />
+    <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Models\RoadData.cs" />
     <Compile Include="Models\TrafficSnapshot.cs" />
+    <Compile Include="Models\LaneTrafficSample.cs" />
+    <Compile Include="Models\LaneTrafficSummary.cs" />
+    <Compile Include="Models\TrafficAnalysisMode.cs" />
+    <Compile Include="Models\TrafficAnalysisOptions.cs" />
+    <Compile Include="Models\TrafficAnalysisReport.cs" />
+    <Compile Include="Models\DiagnosticComparisonSummary.cs" />
+    <Compile Include="Models\TrafficProblem.cs" />
+    <Compile Include="Models\TrafficSegmentTrend.cs" />
+    <Compile Include="Models\TrafficSegmentMeasurement.cs" />
     <Compile Include="Models\VehicleData.cs" />
-    <Compile Include="Patches\DebugOutputPatch.cs" />
     <Compile Include="Patches\NetworkChangePatch.cs" />
     <Compile Include="Services\DecisionEngine.cs" />
     <Compile Include="Services\ServiceBase.cs" />
     <Compile Include="Services\ServiceManager.cs" />
     <Compile Include="Services\TMPEBridge.cs" />
+    <Compile Include="Services\TrafficDiagnosticsAnalyzer.cs" />
+    <Compile Include="Services\TrafficDiagnosticsCsvExporter.cs" />
+    <Compile Include="Services\TrafficHistoryStore.cs" />
     <Compile Include="Services\JunctionConnectionService.cs" />
     <Compile Include="Services\StatisticsService.cs" />
     <Compile Include="Services\TrafficService.cs" />
@@ -88,10 +101,10 @@
     <Folder Include="Properties\" />
   </ItemGroup>
   <ItemGroup>
-    <Analyzer Include="..\..\..\..\..\..\Program Files %28x86%29\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\Assembly-CSharp.dll" />
-    <Analyzer Include="..\..\..\..\..\..\Program Files %28x86%29\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\ColossalManaged.dll" />
-    <Analyzer Include="..\..\..\..\..\..\Program Files %28x86%29\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\ICities.dll" />
-    <Analyzer Include="..\..\..\..\..\..\Program Files %28x86%29\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed\UnityEngine.dll" />
+    <Analyzer Include="$(CitiesManagedDir)\Assembly-CSharp.dll" />
+    <Analyzer Include="$(CitiesManagedDir)\ColossalManaged.dll" />
+    <Analyzer Include="$(CitiesManagedDir)\ICities.dll" />
+    <Analyzer Include="$(CitiesManagedDir)\UnityEngine.dll" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

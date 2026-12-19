@@ -1,99 +1,104 @@
+using System;
 using TrafficOptimizer.Core;
 using TrafficOptimizer.Models;
+using TrafficOptimizer.Utils;
 
 namespace TrafficOptimizer.Services
 {
-	/// <summary>
-	/// Центральная система принятия решений.
-	/// Анализирует данные и выбирает действия.
-	/// </summary>
-	public sealed class DecisionEngine : ServiceBase
-	{
+    public sealed class DecisionEngine : ServiceBase
+    {
+        private TrafficSnapshot _snapshot;
+        private ulong _lastAnalyzedFrame;
 
-		public override string Name { get { return "Decision Engine"; } }
+        public override string Name { get { return "Decision Engine"; } }
 
+        public static TrafficAnalysisReport LatestReport { get; private set; }
 
+        protected override void OnInitialize()
+        {
+            TrafficSnapshot[] history = TrafficHistoryStore.GetRecentSnapshots();
+            LatestReport = history.Length > 0
+                ? history[history.Length - 1].AnalysisReport
+                : null;
 
-		private TrafficSnapshot _snapshot;
+            _snapshot = null;
+            _lastAnalyzedFrame = 0;
+            Logger.Info("DecisionEngine initialized.");
+        }
 
+        protected override void OnUpdate()
+        {
+            if (_snapshot != null && _snapshot.Frame != _lastAnalyzedFrame)
+                Analyze();
+        }
 
+        public void UpdateSnapshot(TrafficSnapshot snapshot)
+        {
+            if (snapshot == null)
+                return;
 
-		protected override void OnInitialize()
-		{
-			Logger.Info(
-				"DecisionEngine initialized.");
+            _snapshot = snapshot;
+            Analyze();
+        }
 
+        public static void ClearLatestReport()
+        {
+            LatestReport = null;
+        }
 
-			_snapshot =
-				new TrafficSnapshot();
-		}
+        public static void RestoreLatestReport(TrafficAnalysisReport report)
+        {
+            LatestReport = report;
+        }
 
+        private void Analyze()
+        {
+            if (_snapshot == null)
+                return;
 
+            ConfigData config = Config.Data;
+            TrafficAnalysisOptions options = new TrafficAnalysisOptions
+            {
+                Mode = (TrafficAnalysisMode)Math.Max(0, Math.Min(2, config.AnalysisMode)),
+                MinimumLaneSamples = config.MinimumLaneSamples,
+                HighRawDensityThreshold = config.HighRawDensityThreshold,
+                MinimumRawDensityDifference = config.MinimumRawDensityDifference,
+                SlowRelativeSpeedThresholdTenThousandths =
+                    config.SlowRelativeSpeedThresholdTenThousandths,
+                SevereRelativeSpeedThresholdTenThousandths =
+                    config.SevereRelativeSpeedThresholdTenThousandths,
+                LaneSpeedDifferenceThresholdTenThousandths =
+                    config.LaneSpeedDifferenceThresholdTenThousandths,
+                MinimumPersistentWindows = config.MinimumPersistentWindows
+            };
 
-		protected override void OnUpdate()
-		{
-			/*
-             * Пока ждём данные от TrafficService.
-             *
-             * Позже:
-             *
-             * анализ пробок
-             * анализ полос
-             * расчёт решений
-             */
-		}
+            TrafficSnapshot[] history = TrafficHistoryStore.GetRecentSnapshots();
+            LatestReport = TrafficDiagnosticsAnalyzer.Analyze(history, options);
+            TrafficHistoryStore.AttachAnalysisReport(
+                _snapshot.Frame,
+                LatestReport);
 
+            StatisticsService statistics =
+                ServiceLocator.Get<StatisticsService>();
+            if (statistics != null)
+                statistics.RecordReport(LatestReport);
 
+            _lastAnalyzedFrame = _snapshot.Frame;
+            Logger.Debug(
+                "Diagnostic report: problems=" + LatestReport.Problems.Length +
+                ", persistent=" + LatestReport.PersistentCongestionCount +
+                ", potential bottlenecks=" + LatestReport.PotentialBottleneckCount +
+                ", lane imbalance candidates=" + LatestReport.LaneImbalanceCount +
+                ", evidence completeness=" +
+                LatestReport.ConfidenceScore.ToString("F2") +
+                ", interventions=none.");
+        }
 
-		/// <summary>
-		/// Передача нового состояния города.
-		/// </summary>
-		public void UpdateSnapshot(
-			TrafficSnapshot snapshot)
-		{
-			if (snapshot == null)
-				return;
-
-
-			_snapshot = snapshot;
-
-
-			Analyze();
-		}
-
-
-
-		/// <summary>
-		/// Анализ состояния.
-		/// </summary>
-		private void Analyze()
-		{
-
-			if (_snapshot.TrafficDensity > 80)
-			{
-				Logger.Debug(
-					"High traffic density detected.");
-			}
-
-
-			if (_snapshot.BottleneckCount > 0)
-			{
-				Logger.Debug(
-					"Traffic bottlenecks detected.");
-			}
-
-		}
-
-
-
-		protected override void OnShutdown()
-		{
-			_snapshot = null;
-
-
-			Logger.Info(
-				"DecisionEngine stopped.");
-		}
-
-	}
+        protected override void OnShutdown()
+        {
+            _snapshot = null;
+            _lastAnalyzedFrame = 0;
+            Logger.Info("DecisionEngine stopped.");
+        }
+    }
 }

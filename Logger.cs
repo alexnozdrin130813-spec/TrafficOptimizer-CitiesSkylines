@@ -1,8 +1,7 @@
-using ICities;
 using System;
 using System.IO;
 using System.Text;
-using ColossalFramework.Plugins;
+using System.Threading;
 
 namespace TrafficOptimizer.Core
 {
@@ -14,12 +13,8 @@ namespace TrafficOptimizer.Core
     /// </summary>
     public static class Logger
     {
-        private static readonly object _lock = new object();
-
-        private static string _logDirectory;
-        private static string _logFile;
-        private static bool _fileLoggingAvailable;
         private static bool _initialized;
+        private static readonly object FallbackLogLock = new object();
 
         /// <summary>
         /// Инициализация логгера.
@@ -30,117 +25,7 @@ namespace TrafficOptimizer.Core
             if (_initialized)
                 return;
 
-            try
-            {
-                string localAppData =
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-
-                if (!string.IsNullOrEmpty(localAppData))
-                {
-                    // Старая Mono не поддерживает Path.Combine с 3+ параметрами
-                    string colossalOrder = Path.Combine(localAppData, "Colossal Order");
-                    string citiesSkylines = Path.Combine(colossalOrder, "Cities_Skylines");
-                    string trafficOptimizerDir = Path.Combine(citiesSkylines, "TrafficOptimizer");
-                    _logDirectory = Path.Combine(trafficOptimizerDir, "Logs");
-
-                    Directory.CreateDirectory(_logDirectory);
-
-                    // Очищаем старые логи (>1 дня — логи не нужны дольше)
-                    CleanupOldLogs(1);
-
-                    _logFile = Path.Combine(_logDirectory, DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-
-                    _fileLoggingAvailable = true;
-
-                    WriteInternal(
-                        "SYSTEM",
-                        "========================================");
-
-                    WriteInternal(
-                        "SYSTEM",
-                        "TrafficOptimizer Logger initialized");
-
-                    WriteInternal(
-                        "SYSTEM",
-                        "Version: " + VersionInfo.Version);
-
-                    WriteInternal(
-                        "SYSTEM",
-                        "========================================");
-                }
-
-                _initialized = true;
-
-                // Пробуем записать в панель отладки игры
-                try
-                {
-                    DebugOutputPanel.AddMessage(
-                        PluginManager.MessageType.Message,
-                        "[TrafficOptimizer] Logger initialized successfully");
-                }
-                catch
-                {
-                    // DebugOutputPanel может быть недоступен на раннем этапе загрузки
-                    // Используем FileFallback в таких случаях
-                    WriteInternal("SYSTEM", "DebugOutputPanel not available, using file fallback");
-                }
-            }
-            catch (Exception ex)
-            {
-                // Экстремальный fallback — пишем во временный файл
-                try
-                {
-                    string fallbackLog = Path.Combine(Path.GetTempPath(), "TrafficOptimizer_Logger_Error.log");
-
-                    File.AppendAllText(
-                        fallbackLog,
-                        string.Format("[{0:HH:mm:ss}] [FATAL] Logger init failed: {1}{2}", DateTime.Now, ex, Environment.NewLine),
-                        Encoding.UTF8);
-                }
-                catch
-                {
-                    // Если даже это не работает — игнорируем
-                }
-            }
-        }
-
-        /// <summary>
-        /// Удаляет логи старше указанного количества дней.
-        /// </summary>
-        private static void CleanupOldLogs(int maxAgeDays)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(_logDirectory))
-                    return;
-
-                if (!Directory.Exists(_logDirectory))
-                    return;
-
-                string[] files = Directory.GetFiles(_logDirectory, "*.log");
-
-                DateTime cutoff = DateTime.Now.AddDays(-maxAgeDays);
-
-                for (int i = 0; i < files.Length; i++)
-                {
-                    try
-                    {
-                        FileInfo fi = new FileInfo(files[i]);
-                        if (fi.Exists && fi.CreationTime < cutoff)
-                        {
-                            fi.Delete();
-                        }
-                    }
-                    catch
-                    {
-                        // Игнорируем ошибки удаления отдельных файлов
-                    }
-                }
-            }
-            catch
-            {
-                // Игнорируем ошибки очистки
-            }
+            _initialized = true;
         }
 
         /// <summary>
@@ -178,6 +63,18 @@ namespace TrafficOptimizer.Core
             Write("EXCEPTION", ex.ToString());
         }
 
+        public static void Exception(string context, Exception ex)
+        {
+            if (ex == null)
+                return;
+
+            Write(
+                "EXCEPTION",
+                (context ?? "Unhandled operation failure") +
+                Environment.NewLine +
+                ex);
+        }
+
         /// <summary>
         /// Debug сообщение.
         /// Записывается, когда включён DebugMode, в том числе в Release-сборке.
@@ -193,83 +90,125 @@ namespace TrafficOptimizer.Core
         /// </summary>
         private static void Write(string level, string message)
         {
+            Write(
+                level,
+                message,
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData));
+        }
+
+        internal static void Write(
+            string level,
+            string message,
+            string localAppDataRoot)
+        {
+            string entry =
+                "[TrafficOptimizer] [" + level + "] " +
+                (message ?? string.Empty);
+            bool isError =
+                string.Equals(level, "ERROR", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(level, "EXCEPTION", StringComparison.OrdinalIgnoreCase);
+            Exception unityLogFailure = null;
+
             try
             {
-                WriteInternal(level, message);
-
-                if (string.Equals(level, "DEBUG", StringComparison.OrdinalIgnoreCase))
-                    return;
-
-                if (string.Equals(level, "ERROR", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(level, "EXCEPTION", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(level, "WARNING", StringComparison.OrdinalIgnoreCase))
                 {
-                    try
-                    {
-                        UnityEngine.Debug.LogError("[TrafficOptimizer] [" + level + "] " + message);
-                    }
-                    catch
-                    {
-                        // The game log may not be available during early startup.
-                    }
+                    UnityEngine.Debug.LogWarning(entry);
                 }
-
-                // Безопасная запись в панель отладки игры
-                try
+                else if (isError)
                 {
-                    PluginManager.MessageType type =
-                        PluginManager.MessageType.Message;
-
-                    switch (level)
-                    {
-                        case "WARNING":
-                            type = PluginManager.MessageType.Warning;
-                            break;
-
-                        case "ERROR":
-                        case "EXCEPTION":
-                            type = PluginManager.MessageType.Error;
-                            break;
-                    }
-
-                    DebugOutputPanel.AddMessage(
-                        type,
-                        "[TrafficOptimizer] [" + level + "] " + message);
+                    UnityEngine.Debug.LogError(entry);
                 }
-                catch
+                else
                 {
-                    // DebugOutputPanel не доступен — пишем только в файл
+                    UnityEngine.Debug.Log(entry);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Никогда не допускаем падения игры из-за логгера.
+                unityLogFailure = ex;
+            }
+
+            if (isError || unityLogFailure != null)
+            {
+                string fallbackEntry = unityLogFailure == null
+                    ? entry
+                    : entry + Environment.NewLine +
+                      "Unity Debug log sink failed: " + unityLogFailure;
+                string fallbackFailure;
+                if (!TryWriteFallback(
+                        fallbackEntry,
+                        localAppDataRoot,
+                        out fallbackFailure))
+                {
+                    ReportLoggingFailure(entry, fallbackFailure);
+                }
             }
         }
 
-        /// <summary>
-        /// Записывает сообщение в лог-файл.
-        /// </summary>
-        private static void WriteInternal(string level, string message)
+        internal static bool TryWriteFallback(
+            string entry,
+            string localAppDataRoot,
+            out string failure)
         {
-            if (!_fileLoggingAvailable || string.IsNullOrEmpty(_logFile))
-                return;
-
+            failure = null;
             try
             {
-                string line = string.Format(
-                    "[{0:HH:mm:ss}] [{1}] {2}",
-                    DateTime.Now,
-                    level,
-                    message);
+                if (string.IsNullOrEmpty(localAppDataRoot))
+                    throw new IOException("Local application-data directory is unavailable.");
 
-                File.AppendAllText(
-                    _logFile,
-                    line + Environment.NewLine,
-                    Encoding.UTF8);
+                string directory = Path.Combine(localAppDataRoot, "Colossal Order");
+                directory = Path.Combine(directory, "Cities_Skylines");
+                directory = Path.Combine(directory, "TrafficOptimizer");
+                Directory.CreateDirectory(directory);
+
+                string path = Path.Combine(directory, "TrafficOptimizer.log");
+                Monitor.Enter(FallbackLogLock);
+                try
+                {
+                    using (StreamWriter writer = new StreamWriter(
+                               path,
+                               true,
+                               new UTF8Encoding(false)))
+                    {
+                        writer.WriteLine(entry ?? string.Empty);
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(FallbackLogLock);
+                }
+
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                // Ошибка записи в файл — не критично
+                failure = ex.ToString();
+                return false;
+            }
+        }
+
+        private static void ReportLoggingFailure(string entry, string failure)
+        {
+            string message =
+                "[TrafficOptimizer] Could not write an exception to the fallback log. " +
+                (failure ?? "Unknown fallback logging error.") +
+                Environment.NewLine +
+                (entry ?? string.Empty);
+            try
+            {
+                UnityEngine.Debug.LogError(message);
+            }
+            catch (Exception)
+            {
+                try
+                {
+                    Console.Error.WriteLine(message);
+                }
+                catch (Exception)
+                {
+                }
             }
         }
 
@@ -278,21 +217,6 @@ namespace TrafficOptimizer.Core
         /// </summary>
         public static void Shutdown()
         {
-            try
-            {
-                WriteInternal(
-                    "SYSTEM",
-                    "TrafficOptimizer shutdown.");
-
-                WriteInternal(
-                    "SYSTEM",
-                    "========================================");
-            }
-            catch
-            {
-                // Игнорируем любые ошибки при завершении.
-            }
-
             _initialized = false;
         }
     }
