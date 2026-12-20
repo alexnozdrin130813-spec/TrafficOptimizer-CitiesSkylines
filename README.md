@@ -1,52 +1,97 @@
-#  TrafficOptimizer
+# TrafficOptimizer
 
-**TrafficOptimizer** is a lightweight, smart traffic improvement mod for *Cities: Skylines*. It is designed to keep your city flowing smoothly and reduce congestion without sacrificing game performance.
+**TrafficOptimizer** is a performance-conscious diagnostics mod for
+*Cities: Skylines I*. It collects bounded traffic telemetry, detects
+persistent lane and congestion candidates, and presents the results in-game
+and as CSV data.
 
- **[Download on Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3817309797)**
+[![Steam Workshop](https://img.shields.io/badge/Steam-Workshop-blue)](https://steamcommunity.com/sharedfiles/filedetails/?id=3817309797)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+> **Current status:** TrafficOptimizer 1.4.7 Beta provides observational
+> diagnostics. It does **not** automatically change vehicle routes or patch
+> `VehicleAI`. Automatic network interventions are disabled by default.
 
 ## Features
 
-*   **Smart Lane Balancing:** Gently distributes vehicles across available lanes to prevent single-lane bottlenecks and underused roads.
-*   **Congestion Reaction:** Dynamically reacts to heavily loaded roads and intersections, helping to clear traffic jams faster.
-*   **Zero Performance Hit:** Designed to be extremely lightweight. No FPS drops, no heavy background calculations. Just pure, efficient optimization.
-*   **Plug & Play:** No complex configuration required. Subscribe, enable, and watch your traffic improve immediately.
+- **Traffic snapshots** - bounded vanilla segment-density and vehicle
+  observations collected on a configurable scan schedule.
+- **Lane telemetry** - optional compatible TM:PE lane speed and sample data
+  with explicit coverage and failure reporting.
+- **Diagnostic reports** - in-game viewer for the latest report and saved
+  analysis history.
+- **CSV export** - snapshots, lane records, comparisons and candidates exported
+  from the mod settings.
+- **Persistent history** - up to 24 bounded snapshots saved with the current
+  city.
+- **Adaptive scanning** - configurable scan depth, interval and startup delay
+  to reduce load impact.
+- **Safe TM:PE integration** - legacy lane connections require both the master
+  intervention switch and the legacy lane-connection option.
 
-## ️ Installation
+## Installation
 
-### Via Steam Workshop (Recommended)
-1. Go to the [Steam Workshop page](https://steamcommunity.com/sharedfiles/filedetails/?id=3817309797)
-2. Click the green **Subscribe** button.
-3. Launch *Cities: Skylines*.
-4. Go to **Content Manager** -> **Mods** and enable **TrafficOptimizer**.
+### Steam Workshop
 
-### Manual Installation
-1. Download the latest release `.dll` file from the [Releases](../../releases) section.
-2. Place the `.dll` file into your mods folder:
-   `Documents/Cities_Skylines/Addons/Mods/`
-3. Launch the game and enable the mod in the Content Manager.
+1. Open the
+   [TrafficOptimizer Workshop page](https://steamcommunity.com/sharedfiles/filedetails/?id=3817309797).
+2. Subscribe to the mod.
+3. Enable **TrafficOptimizer** in **Content Manager -> Mods**.
 
-##  Compatibility
+### Manual build
 
-*   Works perfectly with the vanilla game.
-*   Compatible with most other lightweight mods.
-*   *Note: If you are using heavy traffic overhauls (like TM:PE), TrafficOptimizer can still work alongside them, but its effects might overlap.*
+TrafficOptimizer is built for **.NET Framework 4.7.2** and references game
+assemblies from a local Cities: Skylines installation.
 
-##  For Developers & Modders
+```text
+Cities_Skylines/
+  Cities_Data/
+    Managed/
+      Assembly-CSharp.dll
+      ColossalManaged.dll
+      ICities.dll
+      UnityEngine.dll
+```
 
-This project is open-source under the **MIT License**. You are welcome to explore the source code, learn from it, or use parts of it in your own projects. 
+Build `TrafficOptimizer.csproj` with the `CitiesManagedDir` property pointing
+to the Managed directory:
 
-If you use this code, please keep the original copyright notice and consider giving credit. Pull requests and constructive feedback are always welcome!
+```powershell
+msbuild TrafficOptimizer.csproj /p:Configuration=Release /p:CitiesManagedDir="C:\Program Files (x86)\Steam\steamapps\common\Cities_Skylines\Cities_Data\Managed"
+```
 
-##  Changelog
+Alternatively, use an IDE configured with the same MSBuild property.
 
-*   **v1.0.0** - Initial release on Steam Workshop. Added smart lane balancing and congestion reaction logic.
+## Compatibility
 
-##  Credits & Support
+- **Cities: Skylines I**
+- **TM:PE** is optional and detected through reflection.
+- Missing or incompatible TM:PE APIs do not prevent vanilla diagnostics.
+- Automatic interventions remain opt-in and are off by default.
 
-*   **Author:** [31xela13](https://github.com/alexnozdrin130813-spec)
-*   **Engine:** Cities: Skylines Modding API (C#)
+## Project structure
 
-If this mod helped your city run smoother, please consider leaving a **rating** and a **comment** on the [Steam Workshop page](https://steamcommunity.com/sharedfiles/filedetails/?id=3817309797)! It really helps the mod grow.
+```text
+Core/       Lifecycle, configuration, logging and version data
+Loading/    Per-city save-data integration
+Models/     Traffic snapshots and diagnostic records
+Patches/    Harmony network-change patches
+Services/   Collection, analysis, history and TM:PE adapters
+Utils/      Vehicle, road, lane and scheduling helpers
+docs/       Technical analysis and implementation roadmap
+```
 
----
-*Happy City Building! *
+## Documentation
+
+- [Technical analysis](docs/TECHNICAL_ANALYSIS.md)
+- [Optimization roadmap](docs/OPTIMIZATION_ROADMAP.md)
+
+## Contributing
+
+Contributions are welcome. Please preserve the evidence boundaries in this
+project: do not describe a measurement or candidate as an intervention result
+without a controlled before/after comparison.
+
+## License
+
+TrafficOptimizer is available under the [MIT License](LICENSE).

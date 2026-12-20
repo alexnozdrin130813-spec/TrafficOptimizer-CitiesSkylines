@@ -1,0 +1,24 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+[Bb]uild/
+*.dll
+*.pdb
+
+# Visual Studio / IDE
+.vs/
+.idea/
+*.suo
+*.user
+*.userprefs
+*.ncb
+*.sln.docstates
+
+# .NET / NuGet
+packages/
+*.nupkg
+*.cache
+
+# OS files
+.DS_Store
+Thumbs.db
