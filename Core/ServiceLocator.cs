@@ -18,38 +18,28 @@ namespace TrafficOptimizer.Core
             T service)
             where T : class
         {
-            Type type = typeof(T);
+            if (service == null)
+                throw new ArgumentNullException("service");
 
+            Type type = service.GetType();
 
-            if (_services.ContainsKey(type))
-                return;
-
-
-            _services.Add(
-                type,
-                service);
+            _services[type] = service;
         }
-
-
 
         public static T Get<T>()
             where T : class
         {
             object service;
 
-
             if (_services.TryGetValue(
-                typeof(T),
-                out service))
+                    typeof(T),
+                    out service))
             {
                 return service as T;
             }
 
-
             return null;
         }
-
-
 
         public static void Clear()
         {

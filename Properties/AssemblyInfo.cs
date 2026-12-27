@@ -1,11 +1,10 @@
 using System.Reflection;
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
+using TrafficOptimizer.Core;
 
 [assembly: AssemblyTitle("TrafficOptimizer")]
-[assembly: AssemblyDescription("Diagnostic and traffic-analysis mod for Cities: Skylines I")]
-[assembly: AssemblyCompany("Alexey Nozdrin")]
 [assembly: AssemblyProduct("TrafficOptimizer")]
-[assembly: AssemblyCopyright("Copyright (c) 2026 Alexey Nozdrin")]
-[assembly: AssemblyVersion("1.4.7.0")]
-[assembly: AssemblyFileVersion("1.4.7.0")]
-[assembly: ComVisible(false)]
+[assembly: AssemblyVersion(VersionInfo.AssemblyVersionNumber)]
+[assembly: AssemblyFileVersion(VersionInfo.AssemblyFileVersionNumber)]
+[assembly: AssemblyInformationalVersion(VersionInfo.Version)]
+[assembly: InternalsVisibleTo("TrafficOptimizer.Tests")]

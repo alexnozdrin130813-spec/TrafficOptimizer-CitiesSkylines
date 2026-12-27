@@ -15,7 +15,9 @@ namespace TrafficOptimizer.Core
         /// <summary>
         /// Текущая версия.
         /// </summary>
-        public const string Version = "1.4.7 Beta";
+        public const string Version = "1.4.8 Stable";
+        public const string AssemblyVersionNumber = "1.4.8.0";
+        public const string AssemblyFileVersionNumber = "1.4.8.0";
 
         /// <summary>
         /// Автор.
@@ -57,8 +59,35 @@ namespace TrafficOptimizer.Core
                 {
                     // Игнорируем
                 }
-                return Version;
+                return AssemblyVersionNumber;
             }
+        }
+
+        public static string AssemblyFileVersion
+        {
+            get
+            {
+                try
+                {
+                    AssemblyFileVersionAttribute attribute =
+                        (AssemblyFileVersionAttribute)System.Attribute.GetCustomAttribute(
+                            Assembly.GetExecutingAssembly(),
+                            typeof(AssemblyFileVersionAttribute));
+                    if (attribute != null)
+                        return attribute.Version;
+                }
+                catch
+                {
+                    // Игнорируем
+                }
+
+                return AssemblyFileVersionNumber;
+            }
+        }
+
+        public static string InformationalVersion
+        {
+            get { return Version; }
         }
     }
 }

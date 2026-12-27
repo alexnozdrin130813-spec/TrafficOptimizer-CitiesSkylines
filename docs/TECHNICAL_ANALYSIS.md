@@ -23,7 +23,7 @@
 
 ## 1. Назначение и расхождения с описанием
 
-Описание [Mod.cs](Mod.cs) и Steam Workshop заявляют улучшение потока машин; настройки также обещают автоматическую конфигурацию TM:PE arrows для новых перекрёстков. В активной логике:
+Описание [Mod.cs](../Runtime/Mod.cs) и Steam Workshop заявляют улучшение потока машин; настройки также обещают автоматическую конфигурацию TM:PE arrows для новых перекрёстков. В активной логике:
 
 - есть сегментный vehicle-count proxy и условная TM:PE telemetry по car-capable lanes, но нет алгоритма распределения машин между полосами;
 - нет изменения скорости, приоритета или полосы движения автомобиля;
@@ -53,11 +53,11 @@
 
 ### Жизненный цикл
 
-1. `Mod : IUserMod` в [Mod.cs](Mod.cs) показывает имя/описание, строит панель настроек и вызывает `Bootstrap.Initialize/Shutdown`.
-2. [Bootstrap.cs](Core/Bootstrap.cs) запускает логгер, загружает XML-конфиг, инициализирует `GameState`, ищет Harmony, применяет `NetworkChangePatch`, затем запускает анализаторы и сервисы.
-3. [LoadingExtension.cs](LoadingExtension.cs) отмечает загрузку/выгрузку города и уведомляет `JunctionConnectionService`.
-4. [ThreadingExtension.cs](ThreadingExtension.cs) вызывается игрой на каждом update. Он читает `SimulationManager.instance.m_currentFrameIndex`, а сервисы обновляет только на каждом 64-м новом simulation frame.
-5. [ServiceManager.cs](Services/ServiceManager.cs) создаёт `TrafficService`, `DecisionEngine`, `StatisticsService` и `JunctionConnectionService`; каждый проходит общий lifecycle из [ServiceBase.cs](Services/ServiceBase.cs).
+1. `Mod : IUserMod` в [Mod.cs](../Runtime/Mod.cs) показывает имя/описание, строит панель настроек и вызывает `Bootstrap.Initialize/Shutdown`.
+2. [Bootstrap.cs](../Core/Bootstrap.cs) запускает логгер, загружает XML-конфиг, инициализирует `GameState`, ищет Harmony, применяет `NetworkChangePatch`, затем запускает анализаторы и сервисы.
+3. [LoadingExtension.cs](../Loading/LoadingExtension.cs) отмечает загрузку/выгрузку города и уведомляет `JunctionConnectionService`.
+4. [ThreadingExtension.cs](../Runtime/ThreadingExtension.cs) вызывается игрой на каждом update. Он читает `SimulationManager.instance.m_currentFrameIndex`, а сервисы обновляет только на каждом 64-м новом simulation frame.
+5. [ServiceManager.cs](../Services/ServiceManager.cs) создаёт `TrafficService`, `DecisionEngine`, `StatisticsService` и `JunctionConnectionService`; каждый проходит общий lifecycle из [ServiceBase.cs](../Services/ServiceBase.cs).
 
 ### Важные классы
 
@@ -130,7 +130,7 @@
 
 ### 3.5 TM:PE Junction Connections
 
-Рабочий алгоритм находится в [JunctionConnectionService.cs](Services/JunctionConnectionService.cs):
+Рабочий алгоритм находится в [JunctionConnectionService.cs](../Services/JunctionConnectionService.cs):
 
 1. `NetworkChangePatch` устанавливает postfix для перегрузок `NetManager.CreateSegment` (2 метода в локальной игровой DLL) и `ReleaseSegment` (1 метод). Патч только увеличивает `Revision`.
 2. Сервис замечает изменение ревизии при своём update и ждёт 240 simulation frames. Затем сравнивает подписи всех узлов с сохранённым массивом `NodeSignature`.

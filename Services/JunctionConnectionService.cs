@@ -59,10 +59,14 @@ namespace TrafficOptimizer.Services
 
         public static void OnCityLoaded()
         {
+            int previousCityGeneration = _cityGeneration;
             _cityGeneration++;
             if (_instance != null)
             {
                 TMPEBridge.ResetCache();
+                _instance.LogUnresolvedConnections(
+                    previousCityGeneration,
+                    "a different city was loaded");
                 _instance._ownedConnections.Clear();
                 _instance._reportedRemovalFailure = false;
                 _instance._periodicNodeCursor = 0;
@@ -73,14 +77,19 @@ namespace TrafficOptimizer.Services
 
         public static void OnCityUnloading()
         {
+            int unloadingCityGeneration = _cityGeneration;
             _cityGeneration++;
             if (_instance != null)
             {
                 _instance.RemoveOwnedConnections();
+                _instance.LogUnresolvedConnections(
+                    unloadingCityGeneration,
+                    "the city was unloaded");
                 _instance._knownNodes = null;
                 _instance._periodicNodeCursor = 0;
                 _instance._scanPending = false;
                 _instance._ownedConnections.Clear();
+                _instance._reportedRemovalFailure = false;
             }
             TMPEBridge.ResetCache();
         }
@@ -341,7 +350,7 @@ namespace TrafficOptimizer.Services
             return false;
         }
 
-        private void TrackOwnedConnections(ushort nodeId, List<Connection> connections)
+        internal void TrackOwnedConnections(ushort nodeId, List<Connection> connections)
         {
             List<Connection> owned;
             if (!_ownedConnections.TryGetValue(nodeId, out owned))
@@ -353,7 +362,12 @@ namespace TrafficOptimizer.Services
             owned.AddRange(connections);
         }
 
-        private int RemoveOwnedConnections()
+        internal int OwnedConnectionCount
+        {
+            get { return CountOwnedConnections(); }
+        }
+
+        internal int RemoveOwnedConnections()
         {
             if (_ownedConnections.Count == 0)
                 return 0;
@@ -369,13 +383,15 @@ namespace TrafficOptimizer.Services
             {
                 if (!_reportedRemovalFailure)
                 {
-                    Core.Logger.Warning("Could not resolve TM:PE removal API; retaining ownership records for a later retry.");
+                    Core.Logger.Warning(
+                        "Could not resolve TM:PE removal API; no owned lane connections were removed.");
                     _reportedRemovalFailure = true;
                 }
                 return 0;
             }
 
             int removed = 0;
+            int remaining = 0;
             List<ushort> completedNodes = new List<ushort>();
             foreach (KeyValuePair<ushort, List<Connection>> entry in _ownedConnections)
             {
@@ -398,24 +414,69 @@ namespace TrafficOptimizer.Services
 
                 if (owned.Count == 0)
                     completedNodes.Add(entry.Key);
+                else
+                    remaining += owned.Count;
             }
 
             for (int i = 0; i < completedNodes.Count; i++)
                 _ownedConnections.Remove(completedNodes[i]);
 
-            if (removed > 0)
-                Core.Logger.Info("Removed " + removed + " TrafficOptimizer-owned TM:PE lane connections.");
-            if (_ownedConnections.Count > 0 && !_reportedRemovalFailure)
+            if (remaining > 0)
             {
-                Core.Logger.Warning("Some TrafficOptimizer-owned TM:PE lane connections could not be removed; manual TM:PE settings were left untouched.");
+                if (removed > 0 || !_reportedRemovalFailure)
+                    Core.Logger.Warning(
+                        "TM:PE cleanup incomplete: removed " + removed +
+                        " owned lane connections; " + remaining +
+                        " remain tracked for retry in this city. Manual settings were not cleared.");
                 _reportedRemovalFailure = true;
             }
-            else if (_ownedConnections.Count == 0)
+            else
             {
+                if (removed > 0)
+                    Core.Logger.Info(
+                        "Removed all " + removed +
+                        " TrafficOptimizer-owned TM:PE lane connections.");
                 _reportedRemovalFailure = false;
             }
 
             return removed;
+        }
+
+        private int CountOwnedConnections()
+        {
+            int count = 0;
+            foreach (List<Connection> connections in _ownedConnections.Values)
+                count += connections.Count;
+            return count;
+        }
+
+        private void LogUnresolvedConnections(
+            int cityGeneration,
+            string reason)
+        {
+            if (_ownedConnections.Count == 0)
+                return;
+
+            Core.Logger.Warning(
+                "TrafficOptimizer could not remove " + CountOwnedConnections() +
+                " owned TM:PE lane connections before " + reason +
+                " (city generation " + cityGeneration +
+                "). The lane IDs are being discarded and will not be retried against another city.");
+
+            foreach (KeyValuePair<ushort, List<Connection>> entry in _ownedConnections)
+            {
+                List<Connection> connections = entry.Value;
+                for (int i = 0; i < connections.Count; i++)
+                {
+                    Connection connection = connections[i];
+                    Core.Logger.Warning(
+                        "Unresolved owned TM:PE connection: city generation=" +
+                        cityGeneration + ", node=" + entry.Key +
+                        ", from lane=" + connection.FromLane +
+                        ", to lane=" + connection.ToLane +
+                        ", at start node=" + connection.AtStartNode + ".");
+                }
+            }
         }
 
         private void QueueOwnedConnectionCleanup()
@@ -430,6 +491,9 @@ namespace TrafficOptimizer.Services
             if (simulationManager == null)
             {
                 Core.Logger.Warning("SimulationManager unavailable; TrafficOptimizer-owned TM:PE connections could not be cleaned up.");
+                LogUnresolvedConnections(
+                    _cityGeneration,
+                    "mod shutdown because the simulation manager was unavailable");
                 TMPEBridge.ResetCache();
                 return;
             }
@@ -445,13 +509,25 @@ namespace TrafficOptimizer.Services
                         GameState.CityLoaded)
                     {
                         RemoveOwnedConnections();
+                        LogUnresolvedConnections(
+                            cityGeneration,
+                            "mod shutdown");
                         TMPEBridge.ResetCache();
+                    }
+                    else
+                    {
+                        LogUnresolvedConnections(
+                            cityGeneration,
+                            "deferred cleanup was invalidated by a city or service change");
                     }
                 });
             }
             catch (Exception ex)
             {
                 Core.Logger.Warning("Could not schedule TM:PE connection cleanup: " + ex.Message);
+                LogUnresolvedConnections(
+                    cityGeneration,
+                    "mod shutdown because cleanup could not be scheduled");
                 TMPEBridge.ResetCache();
             }
         }
@@ -895,7 +971,7 @@ namespace TrafficOptimizer.Services
             }
         }
 
-        private struct Connection
+        internal struct Connection
         {
             public readonly uint FromLane;
             public readonly uint ToLane;
