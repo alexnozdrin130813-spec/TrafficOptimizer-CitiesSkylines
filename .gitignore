@@ -8,6 +8,7 @@
 # Visual Studio / IDE
 .vs/
 .idea/
+.vscode/
 *.suo
 *.user
 *.userprefs

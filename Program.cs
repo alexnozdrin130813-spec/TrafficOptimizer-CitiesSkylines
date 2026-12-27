@@ -7,6 +7,7 @@ using System.Text;
 using TrafficOptimizer.Core;
 using TrafficOptimizer.Models;
 using TrafficOptimizer.Services;
+using TrafficOptimizer.Utils;
 
 internal static class Program
 {
@@ -25,10 +26,16 @@ internal static class Program
             TestLaneImbalanceRequiresSameSlowerLane();
             TestOpposingDirectionsAreNotCompared();
             TestHistoryRoundTripAndBounds();
+            TestLegacyHistoryVersionsAreSorted();
             TestCsvRowsHaveStableColumnsAndEscaping();
             TestHarmonyPatchRegistrationDoesNotDependOnReturnValue();
             TestLoggerFallbackFile();
             TestLegacyConfigurationDefaults();
+            TestAssemblyVersionMetadata();
+            TestServiceRegistrationAndSnapshotFlow();
+            TestFailedServiceInitializationIsNotRegistered();
+            TestGarbageVehicleClassification();
+            TestOwnedConnectionRetryAndCitySwitch();
             TestSyntheticTmpeLaneBridge();
             Console.WriteLine("PASS: " + _assertions + " assertions.");
             return 0;
@@ -315,6 +322,184 @@ internal static class Program
         Invoke(store, "Load", new byte[] { 1, 2, 3 });
         loaded = (TrafficSnapshot[])Invoke(store, "GetRecentSnapshots");
         Assert(loaded.Length == 0, "Corrupt history is rejected and cleared.");
+    }
+
+    private static void TestLegacyHistoryVersionsAreSorted()
+    {
+        Type store = typeof(TrafficDiagnosticsAnalyzer).Assembly.GetType(
+            "TrafficOptimizer.Services.TrafficHistoryStore",
+            true);
+
+        for (int version = 1; version <= 4; version++)
+        {
+            Invoke(store, "Load", CreateHistoryFixture(version));
+            TrafficSnapshot[] loaded =
+                (TrafficSnapshot[])Invoke(store, "GetRecentSnapshots");
+            Assert(loaded.Length == 1,
+                "Snapshot format v" + version + " loads.");
+
+            TrafficSnapshot snapshot = loaded[0];
+            Assert(snapshot.SegmentMeasurements[0].SegmentId == 10 &&
+                   snapshot.SegmentMeasurements[1].SegmentId == 20,
+                "Segment measurements from v" + version + " are sorted after loading.");
+
+            TrafficSegmentMeasurement segment;
+            Assert(TrafficDiagnosticsAnalyzer.TryFindSegment(
+                    snapshot.SegmentMeasurements,
+                    10,
+                    out segment) &&
+                   segment.ObservedVehicleCount == 10,
+                "Binary segment lookup succeeds for v" + version + ".");
+
+            Assert(snapshot.TmpeLaneSamples[0].SegmentId == 10 &&
+                   snapshot.TmpeLaneSamples[1].SegmentId == 10 &&
+                   snapshot.TmpeLaneSamples[2].SegmentId == 20,
+                "Lane samples from v" + version + " are grouped by segment.");
+
+            if (version == 1)
+            {
+                float speed;
+                int sampleCount;
+                Assert(snapshot.TmpeLaneSamples[0].LaneId == 0 &&
+                       !TrafficDiagnosticsAnalyzer.TryGetSegmentSpeed(
+                           snapshot.TmpeLaneSamples,
+                           10,
+                           1,
+                           out speed,
+                           out sampleCount),
+                    "Version 1 lane IDs remain unknown and are not treated as lane identity.");
+            }
+            else
+            {
+                float speed;
+                int sampleCount;
+                Assert(snapshot.TmpeLaneSamples[0].LaneId == 101 &&
+                       TrafficDiagnosticsAnalyzer.TryGetSegmentSpeed(
+                           snapshot.TmpeLaneSamples,
+                           10,
+                           1,
+                           out speed,
+                           out sampleCount) &&
+                       speed == 5000f &&
+                       sampleCount == 4,
+                    "Lane-range lookup returns sorted, actual samples for v" + version + ".");
+            }
+        }
+
+        Invoke(store, "Clear");
+    }
+
+    private static byte[] CreateHistoryFixture(int version)
+    {
+        using (MemoryStream stream = new MemoryStream())
+        using (BinaryWriter writer = new BinaryWriter(stream))
+        {
+            writer.Write(0x544F4853);
+            writer.Write(version);
+            writer.Write(1);
+
+            writer.Write((ulong)100);
+            writer.Write(new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc).Ticks);
+            writer.Write(42);
+            writer.Write(2);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(false);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0);
+            writer.Write(0f);
+            writer.Write(0f);
+            writer.Write(2);
+            writer.Write(false);
+            writer.Write(false);
+            writer.Write(0);
+            writer.Write((long)0);
+            writer.Write(0d);
+            writer.Write(-1);
+
+            if (version >= 2)
+            {
+                writer.Write(2);
+                writer.Write(2);
+                writer.Write(true);
+                writer.Write(0);
+            }
+
+            if (version >= 3)
+            {
+                writer.Write(string.Empty);
+                writer.Write((ulong)0);
+                writer.Write(DateTime.MinValue.Ticks);
+                writer.Write(0);
+                writer.Write(0);
+                writer.Write(0);
+                writer.Write(0);
+                writer.Write(0);
+                writer.Write(0);
+            }
+
+            writer.Write(2);
+            WriteFixtureSegment(writer, version, 20, 20);
+            WriteFixtureSegment(writer, version, 10, 10);
+
+            writer.Write(3);
+            WriteFixtureLane(writer, version, 20, 201, 0, 9000);
+            WriteFixtureLane(writer, version, 10, 102, 1, 6000);
+            WriteFixtureLane(writer, version, 10, 101, 0, 4000);
+
+            if (version >= 2)
+            {
+                writer.Write(0);
+                writer.Write(false);
+            }
+
+            writer.Flush();
+            return stream.ToArray();
+        }
+    }
+
+    private static void WriteFixtureSegment(
+        BinaryWriter writer,
+        int version,
+        ushort segmentId,
+        int observedVehicles)
+    {
+        writer.Write(segmentId);
+        writer.Write(observedVehicles);
+        writer.Write(2);
+        writer.Write((byte)100);
+        if (version >= 2)
+        {
+            writer.Write((ushort)(segmentId + 1));
+            writer.Write((ushort)(segmentId + 2));
+            writer.Write((ushort)0);
+        }
+    }
+
+    private static void WriteFixtureLane(
+        BinaryWriter writer,
+        int version,
+        ushort segmentId,
+        uint laneId,
+        byte laneIndex,
+        ushort speed)
+    {
+        writer.Write(segmentId);
+        if (version >= 2)
+            writer.Write(laneId);
+        writer.Write(laneIndex);
+        writer.Write(0);
+        writer.Write((ushort)2);
+        writer.Write((ushort)2);
+        writer.Write((ushort)2);
+        writer.Write(speed);
     }
 
     private static void TestCsvRowsHaveStableColumnsAndEscaping()
@@ -704,6 +889,257 @@ internal static class Program
         Invoke(bridge, "ResetCache");
     }
 
+    private static void TestAssemblyVersionMetadata()
+    {
+        Assembly assembly = typeof(VersionInfo).Assembly;
+        AssemblyFileVersionAttribute fileVersion =
+            (AssemblyFileVersionAttribute)Attribute.GetCustomAttribute(
+                assembly,
+                typeof(AssemblyFileVersionAttribute));
+        AssemblyInformationalVersionAttribute informationalVersion =
+            (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+                assembly,
+                typeof(AssemblyInformationalVersionAttribute));
+
+        Assert(VersionInfo.Version == "1.4.8 Stable" &&
+               VersionInfo.FullName == "TrafficOptimizer v1.4.8 Stable",
+            "The displayed mod version is 1.4.8 Stable.");
+        Assert(assembly.GetName().Version.ToString() ==
+                   VersionInfo.AssemblyVersionNumber &&
+               VersionInfo.AssemblyVersion == VersionInfo.AssemblyVersionNumber,
+            "AssemblyVersion matches the declared 1.4.8.0 version.");
+        Assert(fileVersion != null &&
+               fileVersion.Version == VersionInfo.AssemblyFileVersionNumber &&
+               VersionInfo.AssemblyFileVersion == fileVersion.Version,
+            "AssemblyFileVersion matches the declared 1.4.8.0 version.");
+        Assert(informationalVersion != null &&
+               informationalVersion.InformationalVersion == VersionInfo.Version &&
+               VersionInfo.InformationalVersion == informationalVersion.InformationalVersion,
+            "InformationalVersion preserves the 1.4.8 Stable label.");
+    }
+
+    private static void TestServiceRegistrationAndSnapshotFlow()
+    {
+        Logger.Initialize();
+        GameState.Initialize();
+        typeof(Config).GetField(
+            "_data",
+            BindingFlags.NonPublic | BindingFlags.Static).SetValue(
+                null,
+                new ConfigData());
+
+        Type store = typeof(TrafficDiagnosticsAnalyzer).Assembly.GetType(
+            "TrafficOptimizer.Services.TrafficHistoryStore",
+            true);
+        Invoke(store, "Clear");
+        ServiceLocator.Clear();
+        ServiceManager.Initialize();
+
+        TrafficService trafficService = ServiceLocator.Get<TrafficService>();
+        DecisionEngine decisionEngine = ServiceLocator.Get<DecisionEngine>();
+        StatisticsService statisticsService = ServiceLocator.Get<StatisticsService>();
+        JunctionConnectionService junctionService =
+            ServiceLocator.Get<JunctionConnectionService>();
+        Assert(trafficService != null &&
+               decisionEngine != null &&
+               statisticsService != null &&
+               junctionService != null,
+            "Every initialized service is registered under its concrete type.");
+        Assert(ServiceLocator.Get<ServiceBase>() == null,
+            "Services are not collapsed under the ServiceBase key.");
+
+        TrafficSnapshot snapshot = CreateSnapshot(700, 190, 10, 2500, 7500);
+        Invoke(store, "Add", snapshot);
+        int previousAnalysisCount = StatisticsService.AnalysisCount;
+        trafficService.PublishSnapshot(snapshot);
+        Assert(DecisionEngine.LatestReport != null &&
+               DecisionEngine.LatestReport.Frame == snapshot.Frame,
+            "TrafficService passes the current snapshot to DecisionEngine.");
+        Assert(StatisticsService.LatestReport == DecisionEngine.LatestReport &&
+               StatisticsService.AnalysisCount == previousAnalysisCount + 1 &&
+               StatisticsService.LastAnalysisFrame == snapshot.Frame,
+            "DecisionEngine attaches the report and records it in StatisticsService.");
+
+        ServiceManager.Shutdown();
+        Assert(ServiceLocator.Get<TrafficService>() == null &&
+               ServiceLocator.Get<DecisionEngine>() == null &&
+               ServiceLocator.Get<StatisticsService>() == null &&
+               ServiceLocator.Get<JunctionConnectionService>() == null,
+            "Shutdown clears every service reference from ServiceLocator.");
+
+        ServiceManager.Initialize();
+        Assert(!object.ReferenceEquals(
+                   trafficService,
+                   ServiceLocator.Get<TrafficService>()) &&
+               !object.ReferenceEquals(
+                   decisionEngine,
+                   ServiceLocator.Get<DecisionEngine>()),
+            "Reinitialization registers fresh service instances.");
+        ServiceManager.Shutdown();
+        Invoke(store, "Clear");
+    }
+
+    private static void TestFailedServiceInitializationIsNotRegistered()
+    {
+        ServiceLocator.Clear();
+        FailingTestService failingService = new FailingTestService();
+        Assert(!ServiceManager.InitializeAndRegisterService(failingService) &&
+               !failingService.IsInitialized &&
+               ServiceLocator.Get<FailingTestService>() == null,
+            "A service whose initialization throws is not registered.");
+
+        TestService service = new TestService();
+        Assert(ServiceManager.InitializeAndRegisterService(service) &&
+               ServiceLocator.Get<TestService>() == service,
+            "A successfully initialized service is registered by concrete type.");
+        service.Shutdown();
+        ServiceLocator.Clear();
+    }
+
+    private static void TestGarbageVehicleClassification()
+    {
+        Assert(GetVehicleTypeForService("Garbage") == VehicleType.Service,
+            "Garbage vehicles are classified as service vehicles.");
+        Assert(GetVehicleTypeForService("FireDepartment") == VehicleType.Emergency &&
+               GetVehicleTypeForService("PoliceDepartment") == VehicleType.Emergency &&
+               GetVehicleTypeForService("HealthCare") == VehicleType.Emergency,
+            "Fire, police and healthcare vehicles remain emergency vehicles.");
+        Assert(GetVehicleTypeForService("PublicTransport") == VehicleType.PublicTransport &&
+               GetVehicleTypeForService("Industrial") == VehicleType.Cargo &&
+               GetVehicleTypeForService("Residential") == VehicleType.CitizenCar,
+            "Other major vehicle service categories retain their classifications.");
+    }
+
+    private static VehicleType GetVehicleTypeForService(string serviceName)
+    {
+        MethodInfo method = null;
+        MethodInfo[] methods = typeof(VehicleAnalyzer).GetMethods(
+            BindingFlags.NonPublic | BindingFlags.Static);
+        for (int i = 0; i < methods.Length; i++)
+        {
+            ParameterInfo[] parameters = methods[i].GetParameters();
+            if (methods[i].Name == "GetVehicleType" &&
+                parameters.Length == 1 &&
+                parameters[0].ParameterType.IsEnum)
+            {
+                method = methods[i];
+                break;
+            }
+        }
+
+        if (method == null)
+            throw new InvalidOperationException("Missing service classification method.");
+
+        Type serviceType = method.GetParameters()[0].ParameterType;
+        object service = Enum.Parse(serviceType, serviceName);
+        return (VehicleType)method.Invoke(null, new[] { service });
+    }
+
+    private static void TestOwnedConnectionRetryAndCitySwitch()
+    {
+        Type bridge = typeof(TrafficDiagnosticsAnalyzer).Assembly.GetType(
+            "TrafficOptimizer.Services.TMPEBridge",
+            true);
+        TrafficManager.API.Manager.FakeLaneConnectionManager manager =
+            new TrafficManager.API.Manager.FakeLaneConnectionManager();
+        TrafficManager.API.Implementations.ManagerFactory =
+            new TrafficManager.API.Manager.FakeManagerFactory(manager);
+        Invoke(bridge, "ResetCache");
+
+        JunctionConnectionService service = new JunctionConnectionService();
+        service.Initialize();
+        manager.AddExistingConnection(101, 102, true);
+        manager.AddExistingConnection(201, 202, false);
+        service.TrackOwnedConnections(
+            5,
+            new List<JunctionConnectionService.Connection>
+            {
+                new JunctionConnectionService.Connection(101, 102, true)
+            });
+
+        manager.AllowRemoval = false;
+        Assert(service.RemoveOwnedConnections() == 0 &&
+               service.OwnedConnectionCount == 1 &&
+               manager.ContainsConnection(101, 102, true),
+            "A rejected TM:PE removal keeps ownership for retry in the same city.");
+
+        manager.AllowRemoval = true;
+        Assert(service.RemoveOwnedConnections() == 1 &&
+               service.OwnedConnectionCount == 0 &&
+               !manager.ContainsConnection(101, 102, true) &&
+               manager.ContainsConnection(201, 202, false),
+            "A retry removes only the tracked connection and preserves unrelated settings.");
+
+        TrafficManager.API.Manager.FakeLaneConnectionManager unloadingManager =
+            new TrafficManager.API.Manager.FakeLaneConnectionManager();
+        TrafficManager.API.Implementations.ManagerFactory =
+            new TrafficManager.API.Manager.FakeManagerFactory(unloadingManager);
+        Invoke(bridge, "ResetCache");
+        unloadingManager.AddExistingConnection(301, 302, true);
+        unloadingManager.AllowRemoval = false;
+        service.TrackOwnedConnections(
+            6,
+            new List<JunctionConnectionService.Connection>
+            {
+                new JunctionConnectionService.Connection(301, 302, true)
+            });
+
+        JunctionConnectionService.OnCityUnloading();
+        Assert(service.OwnedConnectionCount == 0 &&
+               unloadingManager.RemoveAttempts == 1,
+            "Failed cleanup is logged and detached when its city unloads.");
+
+        TrafficManager.API.Manager.FakeLaneConnectionManager nextCityManager =
+            new TrafficManager.API.Manager.FakeLaneConnectionManager();
+        nextCityManager.AddExistingConnection(301, 302, true);
+        TrafficManager.API.Implementations.ManagerFactory =
+            new TrafficManager.API.Manager.FakeManagerFactory(nextCityManager);
+        Invoke(bridge, "ResetCache");
+        Assert(service.RemoveOwnedConnections() == 0 &&
+               nextCityManager.RemoveAttempts == 0 &&
+               nextCityManager.ContainsConnection(301, 302, true),
+            "A new city never retries old lane IDs that happen to match.");
+
+        service.Shutdown();
+        TrafficManager.API.Implementations.ManagerFactory = null;
+        Invoke(bridge, "ResetCache");
+    }
+
+    private sealed class TestService : ServiceBase
+    {
+        public override string Name { get { return "Test service"; } }
+
+        protected override void OnInitialize()
+        {
+        }
+
+        protected override void OnUpdate()
+        {
+        }
+
+        protected override void OnShutdown()
+        {
+        }
+    }
+
+    private sealed class FailingTestService : ServiceBase
+    {
+        public override string Name { get { return "Failing test service"; } }
+
+        protected override void OnInitialize()
+        {
+            throw new InvalidOperationException("Expected initialization failure.");
+        }
+
+        protected override void OnUpdate()
+        {
+        }
+
+        protected override void OnShutdown()
+        {
+        }
+    }
+
     private static TrafficSnapshot CreateSnapshot(
         ulong frame,
         byte density,
@@ -826,11 +1262,31 @@ namespace TrafficManager.API
 
 namespace TrafficManager.API.Manager
 {
+    public enum LaneEndTransitionGroup
+    {
+        Road
+    }
+
     public interface IManagerFactory
     {
         object LaneConnectionManager { get; }
         object LaneArrowManager { get; }
         ITrafficMeasurementManager TrafficMeasurementManager { get; }
+    }
+
+    public interface ILaneConnectionManager
+    {
+        bool HasNodeConnections(ushort nodeId);
+        bool AddLaneConnection(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode,
+            LaneEndTransitionGroup transitionGroup);
+        bool RemoveLaneConnection(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode,
+            LaneEndTransitionGroup transitionGroup);
     }
 
     public interface ITrafficMeasurementManager
@@ -843,11 +1299,92 @@ namespace TrafficManager.API.Manager
 
     public sealed class FakeManagerFactory : IManagerFactory
     {
-        public object LaneConnectionManager { get { return null; } }
+        private readonly object _laneConnectionManager;
+
+        public FakeManagerFactory()
+            : this(null)
+        {
+        }
+
+        public FakeManagerFactory(FakeLaneConnectionManager laneConnectionManager)
+        {
+            _laneConnectionManager = laneConnectionManager;
+        }
+
+        public object LaneConnectionManager
+        {
+            get { return _laneConnectionManager; }
+        }
+
         public object LaneArrowManager { get { return null; } }
         public ITrafficMeasurementManager TrafficMeasurementManager
         {
             get { return new FakeTrafficMeasurementManager(); }
+        }
+    }
+
+    public sealed class FakeLaneConnectionManager : ILaneConnectionManager
+    {
+        private readonly HashSet<string> _connections =
+            new HashSet<string>();
+
+        public bool AllowRemoval { get; set; }
+        public int RemoveAttempts { get; private set; }
+
+        public bool HasNodeConnections(ushort nodeId)
+        {
+            return false;
+        }
+
+        public bool AddLaneConnection(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode,
+            LaneEndTransitionGroup transitionGroup)
+        {
+            return _connections.Add(
+                GetConnectionKey(sourceLaneId, targetLaneId, sourceStartNode));
+        }
+
+        public bool RemoveLaneConnection(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode,
+            LaneEndTransitionGroup transitionGroup)
+        {
+            RemoveAttempts++;
+            return AllowRemoval &&
+                   _connections.Remove(
+                       GetConnectionKey(
+                           sourceLaneId,
+                           targetLaneId,
+                           sourceStartNode));
+        }
+
+        public void AddExistingConnection(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode)
+        {
+            _connections.Add(
+                GetConnectionKey(sourceLaneId, targetLaneId, sourceStartNode));
+        }
+
+        public bool ContainsConnection(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode)
+        {
+            return _connections.Contains(
+                GetConnectionKey(sourceLaneId, targetLaneId, sourceStartNode));
+        }
+
+        private static string GetConnectionKey(
+            uint sourceLaneId,
+            uint targetLaneId,
+            bool sourceStartNode)
+        {
+            return sourceLaneId + ":" + targetLaneId + ":" + sourceStartNode;
         }
     }
 
